@@ -35,6 +35,9 @@ venv:
 install: venv
 	$(PYTHON) -m pip install -e ".[dev]"
 
+install-rl: venv
+	$(PYTHON) -m pip install -e ".[dev,llm,rl]"
+
 test:
 	$(PYTHON) -m pytest
 
@@ -60,7 +63,7 @@ play:
 	docker compose up
 
 eval:
-	docker compose --profile eval run --rm agent
+	podman-compose run --rm agent
 
 score:
 	$(PYTHON) evaluate.py --agent submit.agent --seed 42
@@ -68,3 +71,37 @@ score:
 clean:
 	rm -rf .mypy_cache .ruff_cache .pytest_cache
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+
+
+# RL Training parameters
+EPISODES  ?= 3000
+DAYS      ?= 730
+
+train-langgraph-ppo:
+	$(PYTHON) -m agents.langgraph_rl_agent.train --algo ppo --episodes $(EPISODES) --days $(DAYS)
+
+train-langgraph-lstm-ppo:
+	$(PYTHON) -m agents.langgraph_rl_agent.train --algo lstm_ppo --episodes $(EPISODES) --days $(DAYS)
+
+AGENT ?= agents.langgraph_rl_agent.agent
+SEED ?= 42
+SCENARIO ?= scenarios.baseline
+EVAL_DAYS ?= 730
+TIME_BUDGET ?= 600
+
+VERBOSE ?= 1
+
+evaluate:
+	VERBOSE=$(VERBOSE) $(PYTHON) evaluate.py --agent $(AGENT) --seed $(SEED) \
+		$(if $(SCENARIO),--scenario $(SCENARIO)) \
+		$(if $(EVAL_DAYS),--days $(EVAL_DAYS)) \
+		$(if $(TIME_BUDGET),--time-budget $(TIME_BUDGET))
+
+compose-restart:
+	echo "please set these env vars in .env file"
+	echo "LLM_PROVIDER=ollama"
+	echo "OLLAMA_BASE_URL=http://host.containers.internal:11434"
+	echo "OLLAMA_MODEL=qwen2.5:7b"
+	echo "RL_POLICY_TYPE=ppo"
+	podman-compose down
+	podman-compose up --build -d

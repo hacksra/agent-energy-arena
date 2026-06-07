@@ -359,6 +359,7 @@ class OllamaLLM:
             "tools": [_openai_tool_schema(t) for t in tools],
             "stream": False,
             "options": {"num_predict": max_tokens},
+            "keep_alive": "24h",
         }
         r = self._client.post("/api/chat", json=body)
         if r.status_code >= 400:
@@ -654,22 +655,27 @@ def make_llm_from_env(env: dict[str, str] | None = None) -> LLMClient:
     """
     e = env if env is not None else os.environ
     provider = (e.get("LLM_PROVIDER") or "openai").lower()
+    timeout_str = e.get("LLM_TIMEOUT")
+    timeout = float(timeout_str) if timeout_str else 300.0
     if provider == "openai":
         return OpenAILLM(
             api_key=_require_api_key(e, "OPENAI_API_KEY"),
             model=e.get("OPENAI_MODEL") or "gpt-4o-mini",
             base_url=e.get("OPENAI_BASE_URL") or None,
+            timeout=timeout,
         )
     if provider == "anthropic":
         return AnthropicLLM(
             api_key=_require_api_key(e, "ANTHROPIC_API_KEY"),
             model=e.get("ANTHROPIC_MODEL") or "claude-haiku-4-5-20251001",
             base_url=e.get("ANTHROPIC_BASE_URL") or None,
+            timeout=timeout,
         )
     if provider == "ollama":
         return OllamaLLM(
             model=e.get("OLLAMA_MODEL") or "gemma4",
             base_url=e.get("OLLAMA_BASE_URL") or None,
+            timeout=timeout,
         )
     if provider == "nvidia":
         return NvidiaLLM(
@@ -688,8 +694,10 @@ def make_llm_from_env(env: dict[str, str] | None = None) -> LLMClient:
             model=e.get("NIM_MODEL") or "openai/gpt-oss-120b",
             base_url=nim_base_url,
             chat_template_kwargs=_nim_chat_template_kwargs(e),
+            timeout=timeout,
         )
     raise RuntimeError(
         f"unknown LLM_PROVIDER: {provider!r} "
         "(want 'openai', 'anthropic', 'ollama', 'nvidia', or 'nim')"
     )
+

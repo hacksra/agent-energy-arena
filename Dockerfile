@@ -10,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # agent's live-HTTP transport; the rest are world deps.
 COPY pyproject.toml ./
 RUN pip install --upgrade pip setuptools wheel && \
-    pip install fastapi 'uvicorn[standard]' numpy pydantic httpx
+    pip install -e '.[llm]' 2>/dev/null || pip install -e .
 
 COPY world ./world
 COPY agents ./agents
