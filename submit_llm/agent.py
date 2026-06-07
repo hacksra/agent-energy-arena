@@ -119,6 +119,9 @@ class Agent(CoreAgent):
         self._prev_carbon_price: float = -1.0
         self._llm_disabled: bool = False  # latch off after a hard construction-level failure
         self._in_failure: bool = False    # failure-case flag (blackout / low cash) for the prompt
+        # AEA_LLM_ALWAYS=1 → apply LLM overrides on EVERY turn (general controller), for
+        # the generalisation test on novel/held-out scenarios. Default: failure-only.
+        self._always: bool = os.getenv("AEA_LLM_ALWAYS", "0") not in ("0", "", "false", "False")
 
     # -- Turn ----------------------------------------------------------------
 
@@ -137,7 +140,7 @@ class Agent(CoreAgent):
         # purely as a CRISIS MANAGER (Reza: "LLM for failure cases"): it steers recovery
         # when the city is blacking out / near-insolvent, and otherwise stays out of the
         # way. This way it can help but can never drag down the tuned baseline.
-        if self._in_failure and self._overrides:
+        if (self._in_failure or self._always) and self._overrides:
             with self._apply_overrides():
                 return super().act(state)
         return super().act(state)
