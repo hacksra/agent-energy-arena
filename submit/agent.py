@@ -28,8 +28,13 @@ from typing import Any
 
 from agents.scripted.agent import ScriptedAgent
 
-SURVEY_SIZE = 8
+SURVEY_SIZE = 8            # broad discovery sweep (find reservoirs)
+HOME_SURVEY_SIZE = 4       # precise homing survey AT a reservoir → reliable estimates + 4x cheaper
 MAX_SURVEYS = 14
+PER_RESERVOIR_CAP = 2      # best-2 producers per reservoir → spread across all 5
+SURVEY_MIN_CASH = 100_000.0
+# discovery anchors covering the whole 32x32 map incl. EDGES (size-8 ±4 → reaches x/y=29)
+DISC_ANCHORS = [(5, 5), (16, 5), (27, 5), (5, 16), (16, 16), (27, 16), (5, 27), (16, 27), (27, 27)]
 MIN_VOXEL_OIL = 3_000.0
 INJ_SETPOINT = 50.0
 COAL_KW, GAS_KW, SOLAR_KW = 1500.0, 500.0, 150.0
@@ -41,10 +46,10 @@ COAL_PROX_RADIUS = 5
 # defaults = search-optimized "cfg6" for the INTEGRATED agent (full-game
 # 50.8/49.6/43.1; solvency 0.42 — plays the whole world + best resilience).
 # AEA_* env-overridable for re-tuning / cross-seed.
-TARGET_PRODUCERS = 3         # tap a few HIGH-quality cores (B)
+TARGET_PRODUCERS = 9         # TAP ALL 5 reservoirs × best-2 (home-and-drill); re-tuned in 1.4
 QUALITY_OILPERM = 1_729_000.0
-DRILL_MIN_CASH = 99_000.0
-REFINERY_MIN_CASH = 250_000.0
+DRILL_MIN_CASH = 60_000.0
+REFINERY_MIN_CASH = 150_000.0  # build the +91% engine early
 BANK_RESERVE = 75_000.0      # bank cash: only grow the city above this (B)
 HAPPY_TARGET = 1.121
 MAX_TARGET_SOLAR = 3
@@ -77,6 +82,9 @@ class Agent(ScriptedAgent):
         if not hasattr(self, "_survey_seq"):
             self._survey_seq = 0
         self._bad: set[tuple[int, int, int]] = set()
+        self._tapped: dict[int, int] = {}   # reservoir_id → producers drilled (spread across all)
+        self._homed: set[int] = set()       # reservoirs we've done the precise size-4 home survey on
+        self._disc = 0                      # discovery-anchor index (broad sweep)
         self._treas_hist: list[float] = []
         self._recovery = False
         self.rationale: list[dict[str, Any]] = []   # F
@@ -91,6 +99,8 @@ class Agent(ScriptedAgent):
         self.p_refinery = _f("AEA_REFINERY_MIN_CASH", REFINERY_MIN_CASH)
         self.p_quality = _f("AEA_QUALITY_OILPERM", QUALITY_OILPERM)
         self.p_drill = _f("AEA_DRILL_MIN_CASH", DRILL_MIN_CASH)
+        self.p_res_cap = _i("AEA_RES_CAP", PER_RESERVOIR_CAP)
+        self.p_survey_cash = _f("AEA_SURVEY_CASH", SURVEY_MIN_CASH)
         self.p_margin = _f("AEA_RESERVE_MARGIN", RESERVE_MARGIN)
         self.p_decarb = _f("AEA_DECARB_CARBON", DECARB_CARBON)
 
@@ -138,29 +148,12 @@ class Agent(ScriptedAgent):
             if self._parks(tiles, occ, w, h):
                 primary, cause, forecast = "build park (near homes)", f"happiness {happy:.2f}<{self.p_happy}", "lift happiness → pop growth"
 
-        # 2) B) OIL ENGINE: diverse survey → drill across reservoirs → refine
-        vox = self.api.reservoirs(min_oil=1.0, top_k=300).get("voxels", []) or []
-        scored = self._oil_targets(vox, occ)
-        good = [(x, y, z) for s, x, y, z in scored if s > self.p_quality]
-        surveyed = False
-        if not good and self._survey_seq < MAX_SURVEYS and t > 80_000.0:
-            # Home on the best oil found so far (densify a real reservoir); only
-            # sweep to fresh map when nothing is revealed yet (diverse discovery).
-            ax, ay = self._survey_anchor(vox, cx, cy, w, h); self._survey_seq += 1
-            self.api.survey(ax, ay, SURVEY_SIZE); surveyed = True
-            primary, cause, forecast = f"survey ({ax},{ay})", "exploring for new reservoirs", "find more oil to tap"
-        drill_list = good if good else [(x, y, z) for _, x, y, z in scored]
-        if not surveyed and nprod < self.p_target_prod and t > self.p_drill and drill_list \
-                and (good or self._survey_seq >= MAX_SURVEYS):
-            x, y, z = drill_list[0]
-            r = self.api.drill(x, y, z, "production")
-            if isinstance(r, dict) and r.get("ok"):
-                wid = r.get("result", {}).get("id")
-                if wid: self.api.control_well(wid, self.p_setpoint)
-                if nref > 0: self._lay_pipeline_to_refinery(x, y, tiles, occ, w, h)
-                primary, cause, forecast = f"drill producer ({x},{y},{z})", "tapping a fresh oil core", "~+$2-4k/day refined"
-            else:
-                self._bad.add((x, y, z))
+        # 2) B) OIL ENGINE — home on EACH reservoir (precise size-4 survey makes the
+        #    estimate reliable), then drill its best voxel. Proven: R1..R5 all flow
+        #    (38/32/18/34/4 bbl/day) this way; cfg19 only ever tapped ONE reservoir.
+        if nprod < self.p_target_prod and t > self.p_drill:
+            got = self._oil_engine(occ, tiles, w, h, nref)
+            if got: primary, cause, forecast = got
         if nprod >= 1 and nref == 0:
             t2 = float(self.api.state().get("treasury", t))
             if t2 > self.p_refinery:
@@ -187,6 +180,7 @@ class Agent(ScriptedAgent):
             for wl in wells if wl.get("type") == "production" and float(wl.get("setpoint_rate_bbl_day") or 0) > 10
         )
         if nprod >= 1 and ninj < max(1, nprod // 2) and nref >= 1 and t > self.p_reserve and (depleting or ninj == 0 and nprod >= 2):
+            vox = self.api.reservoirs(min_oil=1.0, top_k=300).get("voxels", []) or []
             self._drill_injection_same_reservoir(wells, vox, occ, w, h)
             primary, cause, forecast = "drill injection well", "pressure-support a depleting producer", "+oil rate from tired wells"
 
@@ -288,6 +282,58 @@ class Agent(ScriptedAgent):
             sc.append((oil * float(v.get("perm_estimate_md", 0.0)), x, y, z))
         sc.sort(reverse=True)
         return sc
+
+    def _oil_engine(self, occ, tiles, w, h, nref):
+        """Home on each reservoir then drill its best voxel (spread across all 5)."""
+        vox = self.api.reservoirs(min_oil=1.0, top_k=400).get("voxels", []) or []
+        byres: dict[int, list] = {}
+        for v in vox:
+            x, y, z = int(v["x"]), int(v["y"]), int(v["z"])
+            if (x, y) in occ or (x, y, z) in self._bad:
+                continue
+            rid = int(v.get("reservoir_id", -1))
+            s = float(v.get("oil_estimate_bbl", 0.0)) * float(v.get("perm_estimate_md", 0.0))
+            byres.setdefault(rid, []).append((s, x, y, z))
+        for rid in byres:
+            byres[rid].sort(reverse=True)
+        # target = least-tapped revealed reservoir under cap (tie-break: richest)
+        cands = sorted((self._tapped.get(rid, 0), -byres[rid][0][0], rid)
+                       for rid in byres if self._tapped.get(rid, 0) < self.p_res_cap)
+        if cands:
+            target = cands[0][2]
+            s, x, y, z = byres[target][0]
+            if target not in self._homed:
+                # HOME: precise size-4 survey at the reservoir's richest revealed voxel
+                self.api.survey(x, y, HOME_SURVEY_SIZE)
+                self._homed.add(target)
+                return (f"home-survey R{target} ({x},{y})", f"refine estimate on reservoir {target}", "find its productive core")
+            r = self.api.drill(x, y, z, "production")
+            if isinstance(r, dict) and r.get("ok"):
+                self._tapped[target] = self._tapped.get(target, 0) + 1
+                wid = (r.get("result") or {}).get("id")
+                if wid:
+                    self.api.control_well(wid, self.p_setpoint)
+                if nref > 0:
+                    self._lay_pipeline_to_refinery(x, y, tiles, occ, w, h)
+                return (f"drill producer R{target} ({x},{y},{z})", f"tap reservoir {target} ({len(self._tapped)}/5 tapped)", "~+$1-3k/day refined")
+            self._bad.add((x, y, z))
+            return None
+        # DISCOVERY: no untapped revealed reservoir → broad sweep a new anchor.
+        # Gate: find the FIRST reservoir, then pause exploration until the refinery
+        # is up (the +91% engine pays for the rest), then resume finding the others.
+        if self._disc < len(DISC_ANCHORS) and self._latest_treasury() > self.p_survey_cash \
+                and (not self._tapped or nref >= 1):
+            ax, ay = DISC_ANCHORS[self._disc]
+            self._disc += 1
+            self.api.survey(ax, ay, SURVEY_SIZE)
+            return (f"discover-survey ({ax},{ay})", f"sweep for reservoirs ({len(byres)} found, {len(self._tapped)} tapped)", "find all the oil")
+        return None
+
+    def _latest_treasury(self) -> float:
+        try:
+            return float(self.api.state().get("treasury", 0.0))
+        except Exception:
+            return 0.0
 
     def _survey_anchor(self, vox, cx, cy, w, h):
         best, bs = None, 0.0
