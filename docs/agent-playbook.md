@@ -188,14 +188,14 @@ and jobs headroom; negative deltas unclamped. Idle out-migration shrinks pop
 - `/forecast` (24h supply/demand) and `world.preview.preview_next_day` give
   deterministic next-day projections — the basis for the blackout guard.
 
-## Running qwen_macro (Ollama / WSL)
+## Running qwen_macro (OpenAI)
 
 The agent reads its model from env (`make_llm_from_env`):
 
 ```bash
-export LLM_PROVIDER=ollama
-export OLLAMA_MODEL=qwen3.5:4b          # must support tool-calling
-# export OLLAMA_BASE_URL=http://localhost:11434   # if non-default
+export LLM_PROVIDER=openai
+export OPENAI_API_KEY=sk-...            # your OpenAI API key
+export OPENAI_MODEL=gpt-4o-mini         # must support tool-calling
 
 python evaluate.py --agent agents.qwen_macro.agent --seed 777 \
   --scenario scenarios.baseline --days 730

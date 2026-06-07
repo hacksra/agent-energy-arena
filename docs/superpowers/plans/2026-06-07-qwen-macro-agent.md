@@ -6,12 +6,12 @@
 
 **Architecture:** Subclass `agents.langgraph_agent.agent.LangGraphAgent` (reuse its observe→plan→critique→execute→step graph, `/forecast` pull, and rule critic). Add a lean macro observation summary, five macro tools, deterministic macro executors, and a safety layer that runs every turn inside `_execute`. The LLM steers; physics and solvency are not left to it.
 
-**Tech Stack:** Python 3.11, FastAPI `TestClient` (in-process world), `langgraph` (optional `[llm]` extra), Ollama via `make_llm_from_env` (`LLM_PROVIDER=ollama`, `OLLAMA_MODEL=qwen3.5:4b`). Offline tests use `agents.llm.MockLLM` — no Ollama needed.
+**Tech Stack:** Python 3.11, FastAPI `TestClient` (in-process world), `langgraph` (optional `[llm]` extra), OpenAI via `make_llm_from_env` (`LLM_PROVIDER=openai`, `OPENAI_MODEL=gpt-4o-mini`). Offline tests use `agents.llm.MockLLM` — no OpenAI needed.
 
 **Doctrine source:** [`docs/agent-playbook.md`](../../agent-playbook.md). **Spec:** [`docs/superpowers/specs/2026-06-07-qwen-macro-agent-design.md`](../specs/2026-06-07-qwen-macro-agent-design.md).
 
 **Run the offline tests with:** `python -m pytest agents/tests/test_qwen_macro.py -v`
-(These use `MockLLM`; they do NOT need Ollama/WSL. The real eval — `evaluate.py` with `LLM_PROVIDER=ollama` — is run by the user on WSL.)
+(These use `MockLLM`; they do NOT need OpenAI. The real eval — `evaluate.py` with `LLM_PROVIDER=openai` — is run by the user.)
 
 ## File structure
 
@@ -1113,14 +1113,14 @@ git commit -m "test(qwen_macro): oil gate + end-to-end MockLLM smoke"
 Append to `docs/agent-playbook.md`:
 
 ```markdown
-## Running qwen_macro (Ollama / WSL)
+## Running qwen_macro (OpenAI)
 
 The agent reads its model from env (`make_llm_from_env`):
 
 ```bash
-export LLM_PROVIDER=ollama
-export OLLAMA_MODEL=qwen3.5:4b          # must support tool-calling
-# export OLLAMA_BASE_URL=http://localhost:11434   # if non-default
+export LLM_PROVIDER=openai
+export OPENAI_API_KEY=sk-...            # your OpenAI API key
+export OPENAI_MODEL=gpt-4o-mini         # must support tool-calling
 
 python evaluate.py --agent agents.qwen_macro.agent --seed 777 \
   --scenario scenarios.baseline --days 730
@@ -1128,7 +1128,7 @@ python autopsy.py                        # autopsy the newest run
 python evaluate_batch.py --agent agents.qwen_macro.agent   # full sweep
 ```
 
-Offline (no Ollama) sanity: `python -m pytest agents/tests/test_qwen_macro.py -v`.
+Offline (no OpenAI) sanity: `python -m pytest agents/tests/test_qwen_macro.py -v`.
 ```
 
 - [ ] **Step 2: Commit**
