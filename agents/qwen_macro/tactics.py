@@ -98,14 +98,20 @@ def can_spend(obs: dict[str, Any], cost: float, *, tier: str, spent: float = 0.0
     - emergency: survival power. Allowed whenever physically affordable.
     - revenue: income-growing civilian builds. Allowed down to REVENUE_FLOOR.
     - speculative: oil / extra renewables / battery. Held above a floor that
-      tracks current daily burn.
+      tracks current burn.
     """
     treasury = float(obs.get("treasury", 0.0)) - spent
     if tier == "emergency":
-        return treasury - cost >= 0.0
+        return treasury >= cost  # bypasses floors
+
+    burn = max(0.0, daily_burn(obs))
     if tier == "revenue":
-        return treasury - cost >= REVENUE_FLOOR
-    floor = MIN_ABSOLUTE_CASH + max(0.0, daily_burn(obs)) * RUNWAY_DAYS
+        # Reduced from RUNWAY_DAYS (60) to 10 to allow escaping the fixed-cost spiral!
+        # If the floor is too high, the agent can't build the very things that reduce the burn.
+        floor = REVENUE_FLOOR + burn * 10
+    else:
+        floor = MIN_ABSOLUTE_CASH + burn * RUNWAY_DAYS
+        
     return treasury - cost >= floor
 
 

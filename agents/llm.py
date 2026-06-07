@@ -152,7 +152,7 @@ class OpenAILLM:
     ) -> LLMResponse:
         body = {
             "model": self.model,
-            "max_tokens": max_tokens,
+            "max_completion_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},

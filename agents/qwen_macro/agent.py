@@ -123,11 +123,27 @@ class QwenMacroAgent(LangGraphAgent):
         if tactics.power_short(obs) or tactics.observed_outage(obs):
             built = self._build_road_adj("coal_plant", obs, tier="emergency")
             if not built:
-                clamp = 1  # could not provision — minimise blackout days
+                # Fallback: if we can't afford baseload, spam solar to cover daytime,
+                # then batteries to cover night, slashing the penalty until the plant recovers.
+                while tactics.counts_by_type(obs).get("solar_farm", 0) < 4:
+                    if not self._build_perimeter("solar_farm", obs, tier="emergency"):
+                        break
+                while tactics.counts_by_type(obs).get("battery", 0) < 2:
+                    if not self._build_perimeter("battery", obs, tier="emergency"):
+                        break
+                clamp = 1  # could not provision baseload — minimise blackout days
 
         counts = tactics.counts_by_type(obs)
         if counts.get("park", 0) == 0:
             self._build_road_adj("park", obs, tier="revenue")
+
+        # Proactively build solar farms and batteries to reduce blackout risk from early plant failures.
+        while tactics.counts_by_type(obs).get("solar_farm", 0) < 4:
+            if not self._build_perimeter("solar_farm", obs, tier="speculative"):
+                break
+        while tactics.counts_by_type(obs).get("battery", 0) < 2:
+            if not self._build_perimeter("battery", obs, tier="speculative"):
+                break
 
         return clamp
 

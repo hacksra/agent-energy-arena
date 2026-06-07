@@ -110,7 +110,7 @@ def test_openai_chat_sends_chat_completions_payload() -> None:
     body = stub.last_json
     assert body is not None
     assert body["model"] == "gpt-test"
-    assert body["max_tokens"] == 128
+    assert body["max_completion_tokens"] == 128
     assert body["messages"] == [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "usr"},
