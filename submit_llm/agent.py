@@ -47,7 +47,7 @@ from submit.agent import Agent as CoreAgent
 # handful of calls across the 3650-day game keeps us far under the 600s
 # wall-clock budget and the 1M-token ceiling, while still re-steering the
 # deterministic core whenever the macro picture has had time to move.
-STRATEGY_INTERVAL_DAYS: int = 45
+STRATEGY_INTERVAL_DAYS: int = 21   # call more often (was 45) so the LLM steers actively
 
 # Ollama defaults. Overridable via env so the graceful-fallback test can
 # point us at a dead endpoint (OLLAMA_BASE_URL=http://127.0.0.1:1) and
@@ -118,6 +118,7 @@ class Agent(CoreAgent):
         self._prev_event_types: frozenset[str] = frozenset()
         self._prev_carbon_price: float = -1.0
         self._llm_disabled: bool = False  # latch off after a hard construction-level failure
+        self._in_failure: bool = False    # failure-case flag (blackout / low cash) for the prompt
 
     # -- Turn ----------------------------------------------------------------
 
@@ -131,11 +132,15 @@ class Agent(CoreAgent):
         if self._should_consult(state):
             self._consult_strategist(state)  # never raises (except BudgetExpired)
 
-        # Run the unmodified core under whatever overrides the strategist
-        # last set. The patch is restored in all cases, including if the
-        # core raises BudgetExpired mid-turn.
-        with self._apply_overrides():
-            return super().act(state)
+        # Apply the LLM's overrides ONLY in a failure state. The search-tuned core is
+        # already optimal on nominal turns (the LLM only *hurts* there), so the LLM acts
+        # purely as a CRISIS MANAGER (Reza: "LLM for failure cases"): it steers recovery
+        # when the city is blacking out / near-insolvent, and otherwise stays out of the
+        # way. This way it can help but can never drag down the tuned baseline.
+        if self._in_failure and self._overrides:
+            with self._apply_overrides():
+                return super().act(state)
+        return super().act(state)
 
     # -- Strategist gating ---------------------------------------------------
 
@@ -164,8 +169,17 @@ class Agent(CoreAgent):
         self._prev_event_types = event_types
         self._prev_carbon_price = carbon
 
+        # FAILURE signals → consult immediately so the LLM steers recovery (Reza's
+        # "LLM for failure cases"): a blackout, or treasury near insolvency.
+        treasury = float(state.get("treasury", 0.0))
+        td = state.get("today") or {}
+        self._in_failure = (float(td.get("blackout_hours", 0) or 0) > 0) or treasury < 50_000.0
+
         due = (day - self._last_strategy_day) >= STRATEGY_INTERVAL_DAYS
-        return due or regime_change
+        # In a failure state consult promptly, but no more often than every 10 days
+        # so a long crisis can't blow the wall-clock budget on Ollama calls.
+        failure_due = self._in_failure and (day - self._last_strategy_day) >= 10
+        return due or regime_change or failure_due
 
     # -- LLM call (best-effort) ---------------------------------------------
 
@@ -246,11 +260,14 @@ class Agent(CoreAgent):
             '  "expand_oil": boolean (drill/produce more oil),\n'
             '  "add_renewables": boolean (build more solar/storage),\n'
             '  "decarbonise": boolean (lean toward lower-carbon power),\n'
+            '  "conserve_cash": boolean (TRUE in a crisis: hold cash, stop growing the city),\n'
             '  "aggressiveness": one of "low","med","high" (build pace / risk).\n'
             "Goal: maximise treasury and population while keeping happiness > 1.0 and "
             "growing renewable share. Oil revenue funds growth; carbon price taxes "
             "fossil output, so rising carbon argues for decarbonise=true and renewables. "
-            "Keep population alive (happiness drives growth)."
+            "Keep population alive (happiness drives growth). IN A FAILURE STATE (blackout "
+            "or near-insolvency) set conserve_cash=true and aggressiveness=low to STOP the "
+            "death-spiral: stop expanding the city, hold cash, and let oil revenue rebuild."
         )
 
         user = (
@@ -261,6 +278,7 @@ class Agent(CoreAgent):
             f"production_wells={n_prod} refineries={n_refinery} "
             f"oil_yesterday={total_prod_bbl:.0f}bbl/day\n"
             f"active_events={events}\n"
+            f"STATUS={'!!! FAILURE STATE (blackout or near-insolvency) — prioritise recovery !!!' if self._in_failure else 'nominal'}\n"
             "Return the JSON object only."
         )
         return system, user
@@ -268,68 +286,43 @@ class Agent(CoreAgent):
     # -- Targets → knob overrides -------------------------------------------
 
     def _targets_to_overrides(self, targets: dict[str, Any]) -> dict[str, float]:
-        """Translate the LLM's high-level intents into bounded overrides of
-        the core's module-level tunables. Everything is clamped, so a wild
-        suggestion degrades gracefully toward the core's own defaults."""
-        overrides: dict[str, float] = {}
-
+        """Translate the LLM's intents into bounded overrides of the core's
+        INSTANCE knobs (self.p_*). (The core reads self.p_* set in __init__, NOT
+        the module constants — so we must patch the instance, else the LLM is a
+        no-op.) Everything is clamped, so a wild suggestion degrades gracefully."""
+        ov: dict[str, float] = {}
         aggr = str(targets.get("aggressiveness", "med")).strip().lower()
         aggr_scale = {"low": -1, "med": 0, "high": 1}.get(aggr, 0)
 
-        # Oil: more producers when expanding, fewer when not. Centered on
-        # the core default so med/expand keeps the baseline.
+        # Oil expansion → producers per reservoir cap + target producers.
         if isinstance(targets.get("expand_oil"), bool):
-            base = int(core_mod.TARGET_PRODUCERS)
-            delta = (1 if targets["expand_oil"] else -1) + aggr_scale
-            overrides["TARGET_PRODUCERS"] = _clamp(
-                base + delta, *_TARGET_PRODUCERS_BOUNDS
-            )
+            d = (1 if targets["expand_oil"] else -1) + aggr_scale
+            ov["p_target_prod"] = _clamp(int(self.p_target_prod) + 2 * d, 4, 14)
 
-        # Renewables / decarbonise both push the solar cap up.
+        # Renewables / decarbonise push the solar cap up.
         want_renew = bool(targets.get("add_renewables")) or bool(targets.get("decarbonise"))
-        base_solar = int(core_mod.MAX_TARGET_SOLAR)
-        solar_delta = (2 if want_renew else 0) + aggr_scale
-        overrides["MAX_TARGET_SOLAR"] = _clamp(
-            base_solar + solar_delta, *_MAX_TARGET_SOLAR_BOUNDS
-        )
+        ov["p_max_solar"] = _clamp(int(self.p_max_solar) + (2 if want_renew else 0) + aggr_scale, 1, 9)
 
-        # Population target → housing/jobs headroom. A higher target (and
-        # higher aggressiveness) widens the headroom so the core keeps
-        # building houses + commercial ahead of pop; a lower target tightens
-        # it to conserve cash. We compare to current pop via the snapshot we
-        # stashed on the instance.
+        # Population target → soft-cap + housing/jobs headroom.
         tp = targets.get("target_population")
         if isinstance(tp, (int, float)) and tp > 0:
-            cur_pop = max(1, int(self._prev_population))
-            ratio = float(tp) / cur_pop
-            # ratio>1 means "grow": widen headroom; <1 means "hold": tighten.
-            grow_kick = 6.0 * (ratio - 1.0)  # +6 per 100% above current
-            # Also lift/lower the core's hard population soft-cap so the
-            # target is actually reachable (the core stops growing pop infra
-            # at POP_SOFT_CAP regardless of headroom). Only present on newer
-            # cores — fall back to a sane default base if absent.
-            if hasattr(core_mod, "POP_SOFT_CAP"):
-                overrides["POP_SOFT_CAP"] = _clamp(float(tp), *_POP_SOFT_CAP_BOUNDS)
+            ov["p_pop_cap"] = _clamp(float(tp), 60, 340)
+            grow = 6.0 * (float(tp) / max(1, int(self._prev_population)) - 1.0)
         else:
-            grow_kick = 0.0
-        head_base_h = int(core_mod.HOUSING_HEADROOM)
-        head_base_j = int(core_mod.JOBS_HEADROOM)
-        aggr_kick = 6.0 * aggr_scale
-        overrides["HOUSING_HEADROOM"] = _clamp(
-            head_base_h + grow_kick + aggr_kick, *_HOUSING_HEADROOM_BOUNDS
-        )
-        overrides["JOBS_HEADROOM"] = _clamp(
-            head_base_j + grow_kick + aggr_kick, *_JOBS_HEADROOM_BOUNDS
-        )
-
-        # Decarbonise / high aggression → hold happiness a touch higher so
-        # population (and therefore staffed wells) stays robust.
+            grow = 0.0
+        ak = 6.0 * aggr_scale
+        ov["p_house"] = _clamp(int(self.p_house) + grow + ak, 4, 40)
+        ov["p_jobs"] = _clamp(int(self.p_jobs) + grow + ak, 4, 40)
         if bool(targets.get("decarbonise")) or aggr_scale > 0:
-            overrides["HAPPY_TARGET"] = _clamp(
-                float(core_mod.HAPPY_TARGET) + 0.05, *_HAPPY_TARGET_BOUNDS
-            )
+            ov["p_happy"] = _clamp(float(self.p_happy) + 0.05, 1.05, 1.30)
 
-        return overrides
+        # FAILURE RECOVERY: when the LLM says conserve (or aggressiveness=low),
+        # raise the bank reserve (grow the city less, hold more cash) and pull the
+        # population cap in — this is the lever that breaks a solvency death-spiral.
+        if bool(targets.get("conserve_cash")) or aggr_scale < 0:
+            ov["p_reserve"] = _clamp(float(self.p_reserve) + 60_000, 60_000, 320_000)
+            ov["p_pop_cap"] = _clamp(min(ov.get("p_pop_cap", self.p_pop_cap), self._prev_population + 10), 40, 340)
+        return ov
 
     @property
     def _prev_population(self) -> int:
@@ -341,36 +334,25 @@ class Agent(CoreAgent):
 
     @contextmanager
     def _apply_overrides(self) -> Iterator[None]:
-        """Temporarily patch `submit.agent` module constants to the current
-        overrides, run the body, then restore the originals.
-
-        The core's `act()` reads these as module globals, so this is the
-        only way to steer them without editing `submit/agent.py`. We snapshot
-        and restore the full `_PATCHABLE` set (not just the overridden ones)
-        so a partial override map can't leave a stale value behind, and the
-        restore runs even if the core raises (e.g. BudgetExpired)."""
+        """Temporarily patch the core's INSTANCE knobs (self.p_*) to the current
+        overrides, run the body, restore. The core's act() reads self.p_* (copied
+        from the module constants in __init__), so patching the module globals does
+        NOTHING to a live agent — we must set the instance attributes. Restore runs
+        even if the core raises (e.g. BudgetExpired)."""
         if not self._overrides:
             yield
             return
-        # Snapshot only names actually present on the core (POP_SOFT_CAP and
-        # friends may be absent on an older/refactored core).
-        saved = {name: getattr(core_mod, name) for name in _PATCHABLE if hasattr(core_mod, name)}
+        saved = {a: getattr(self, a) for a in self._overrides if hasattr(self, a)}
         try:
-            for name, value in self._overrides.items():
-                if name not in saved:
+            for a, v in self._overrides.items():
+                if a not in saved:
                     continue
-                # Preserve int-ness for the count/headroom knobs; HAPPY_TARGET
-                # stays float.
-                original = saved[name]
-                setattr(
-                    core_mod,
-                    name,
-                    int(round(value)) if isinstance(original, int) else float(value),
-                )
+                cur = saved[a]
+                setattr(self, a, int(round(v)) if isinstance(cur, int) else float(v))
             yield
         finally:
-            for name, value in saved.items():
-                setattr(core_mod, name, value)
+            for a, v in saved.items():
+                setattr(self, a, v)
 
 
 def _parse_targets(text: str) -> dict[str, Any] | None:
