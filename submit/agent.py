@@ -54,6 +54,10 @@ HOUSING_HEADROOM = 18
 PROD_SETPOINT_FLOOR = 55.0
 RESERVE_MARGIN = 1.25        # firm vs true peak (G)
 DECARB_CARBON = 40.0
+MAX_WIND = 3                 # full-toolset: diversify renewables (night/low-sun)
+MAX_BATTERY = 2             # firm storage
+MAX_INDUSTRIAL = 1         # high-value jobs/revenue (powered) — showcase + revenue
+INJECT_AT_FRAC = 0.6       # drill an injector to boost a producer once it drops below this of peak
 # rescue (C)
 RESCUE_TREND_WINDOW = 6      # decisions to look back
 RESCUE_CASH_FLOOR = 30_000.0
@@ -169,16 +173,37 @@ class Agent(ScriptedAgent):
         # 3) G) power-aware reserve: hold firm above the TRUE peak (incl. process loads)
         peak = self._true_peak(pop, td, wells, nref)
         firm = ncoal * COAL_KW + ngas * GAS_KW
-        if firm < self.p_margin * peak and t > self.p_reserve and nref >= 1:
+        # Build a gas peaker if the fleet can't cover peak OR for N-1 backup vs
+        # plant-failure (keep 1-2 — full toolset + resilience). Capped at 3.
+        need_gas = (firm < self.p_margin * peak or ngas < 2) and ngas < 3
+        if need_gas and t > self.p_reserve and nref >= 1:
             if self._build_gas_peaker_with_supply(t, cx, cy, w, h, occ, tiles):
-                primary, cause, forecast = "build gas peaker", f"firm {firm:.0f}<{self.p_margin:.2f}×peak {peak:.0f}", "avoid blackout"
+                primary, cause, forecast = "build gas peaker", "firm backup (N-1 vs plant failure)", "avoid blackout"
 
-        # 4) decarbonise: solar (+ retire coal when safe)
+        # 2b) injection wells — boost a depleting producer (full toolset, real lift)
+        ninj = sum(1 for x in wells if x.get("type") == "injection")
+        depleting = any(
+            float(wl.get("current_rate_bbl_day") or 0) < INJECT_AT_FRAC * float(wl.get("setpoint_rate_bbl_day") or 1)
+            for wl in wells if wl.get("type") == "production" and float(wl.get("setpoint_rate_bbl_day") or 0) > 10
+        )
+        if nprod >= 1 and ninj < max(1, nprod // 2) and nref >= 1 and t > self.p_reserve and (depleting or ninj == 0 and nprod >= 2):
+            self._drill_injection_same_reservoir(wells, vox, occ, w, h)
+            primary, cause, forecast = "drill injection well", "pressure-support a depleting producer", "+oil rate from tired wells"
+
+        # 4) decarbonise + full renewable toolset: solar, WIND, BATTERY (+ retire coal when safe)
         decarb = carbon > self.p_decarb
         eff_solar = self.p_max_solar + (4 if decarb else 0)
+        nwind = sum(1 for ti in tiles if ti.get("type") == "wind_turbine")
+        nbatt = sum(1 for ti in tiles if ti.get("type") == "battery")
         if t > self.p_reserve and nsolar < eff_solar:
             if self._build_plant("solar_farm", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build solar", "lift renewable share / cut carbon", "R↑, fuel↓"
+        elif t > self.p_reserve and nwind < MAX_WIND:
+            if self._build_plant("wind_turbine", t, cx, cy, w, h, occ):
+                primary, cause, forecast = "build wind turbine", "diversify renewables (covers low-sun hours)", "R↑"
+        elif t > self.p_reserve and nbatt < MAX_BATTERY:
+            if self._build_plant("battery", t, cx, cy, w, h, occ):
+                primary, cause, forecast = "build battery", "firm the renewables", "store surplus → cover evening peak"
 
         # 5) B) BANK: grow the city only AFTER the oil engine exists, only to the
         #    soft cap (to staff the oil), then accumulate (don't burn oil cash on a big city).
@@ -189,6 +214,9 @@ class Agent(ScriptedAgent):
             elif jobs <= pop + self.p_jobs:
                 if self._ensure_road_then("commercial", t, cx, cy, w, h, occ, tiles):
                     primary, cause, forecast = "build commercial", "jobs headroom + revenue", "pop↑, +commercial $"
+            elif sum(1 for ti in tiles if ti.get("type") == "industrial") < MAX_INDUSTRIAL and t > 140_000 and pop >= 90:
+                if self._ensure_road_then("industrial", t, cx, cy, w, h, occ, tiles):
+                    primary, cause, forecast = "build industrial", "high-value jobs + revenue (powered)", "+industrial $ when staffed"
 
         # 6) B) demolish spent oil infra (depleted → refineries idle → cut opex)
         if total_prod < 3.0 and nref >= 1 and self._survey_seq >= MAX_SURVEYS:
@@ -242,11 +270,12 @@ class Agent(ScriptedAgent):
 
     # ---------------------------------------------------------------- G: power
     def _true_peak(self, pop, td, wells, nref) -> float:
-        civ = max((td.get("demand_kw_by_hour", [0]) or [0])) or (pop * PER_CAPITA_KW * 1.5)
-        well_kw = sum(WELL_KWH_PER_BBL * float(wl.get("setpoint_rate_bbl_day", 0) or 0) / 24.0
-                      for wl in wells if wl.get("type") == "production")
-        ref_kw = nref * 250.0 * REFINERY_KWH_PER_BBL / 24.0  # refinery process load (invisible elsewhere)
-        return civ + well_kw + ref_kw
+        # demand_kw_by_hour ALREADY includes the refinery + well process loads,
+        # so use it directly. (A prior version added nref*250*200/24, which used
+        # the 250 cap not actual throughput → ~7x overestimate → runaway gas builds.)
+        dem = max((td.get("demand_kw_by_hour", [0]) or [0]))
+        base = dem if dem > 0 else pop * PER_CAPITA_KW * 1.5
+        return base * 1.1
 
     # ---------------------------------------------------------------- B/H helpers
     def _oil_targets(self, vox, occ):
