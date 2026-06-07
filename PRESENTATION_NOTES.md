@@ -33,6 +33,12 @@ Drilling the best (high-perm) voxel of EACH reservoir and measuring REAL product
 - **Production is driven by PERMEABILITY, not the oil estimate.** R5 has oil but perm 104 → only 4 bbl/day (marginal).
 - **Survey ESTIMATES are noisy:** drilling off `oil_estimate×perm_estimate` can hit dead rock (0 bbl/day). The fix is "drill by perm + VERIFY production, abandon duds" (survey a found reservoir precisely first). This is the open agent-improvement lever (Phase 1).
 
+## Phase 1 result — the multi-reservoir "boom" agent (committed a60bd0a)
+- **Fix:** home on each reservoir with a precise **size-4 survey** (4× cheaper than the size-8 default, and it makes the local estimate reliable so the drilled voxel actually flows), then drill its best voxel; refinery built early; spread across reservoirs (cap 3).
+- **Result (2-yr, all 6 scenarios, search-tuned cfg19): mean 68.6** — baseline 70.2, economy 58.1, grid 69.5, covid 69.9, **hormuz 74.1**, ukraine 69.8.
+- vs the old single-reservoir agent (~50s at 10yr / 62 at 2yr). **Solvency 1.0 on baseline+hormuz**, pop ~148, full 14-component city, treasury ends **+$157k** (was a −$3.5M collapse).
+- The agent now genuinely **plays the whole world**: 5 producers + 2 injectors across multiple reservoirs, refinery+pipelines, solar/wind/battery/gas/coal, houses/commercial/industrial/parks.
+
 ## Engine bugs we found (contribution; see BUGS.md)
 - Oil over-credit near depletion; cross-reservoir drain vs single-reservoir credit; survey-size default 8 vs 4 (4× silent overspend). + 12 doc-vs-code drifts.
 
