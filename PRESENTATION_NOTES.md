@@ -47,6 +47,12 @@ Drilling the best (high-perm) voxel of EACH reservoir and measuring REAL product
 ## Comparison vs the scripted baseline (2-yr, 6 scenarios)
 - Our agent **wins 4/6, ties 2**: baseline 70 vs 63, grid 70 vs 60, hormuz 69 vs 65, covid 70 vs 68; ~tie economy (51) & ukraine (70). `analysis/figures/comparison.jpg`.
 
+## Three counter-intuitive findings (great jury material — the agent "knows" things that look wrong)
+1. **Pipeline routing bug → refinery refined 0%.** The base `_lay_pipeline_to_refinery` lays a straight L-path and *skips* occupied cells → gaps → no well ever connects → all oil sold as raw crude, refinery just burned $300/day opex. We **override with BFS routing** (route around obstacles) → wells connect → refinery works. (Reza spotted the disconnected pipelines in the plots.)
+2. **Refining is a SCORE TRAP.** Forcing full refining (+91% revenue) *lowers* the score ~7 pts: refining is power-hungry (200 kWh/bbl) → coal → **crashes the renewable-share axis R (20%)**, while the treasury axis is already saturated (`tanh` past $300k) so the extra cash buys nothing. ⇒ under a carbon-weighted objective, **fossil-powered value-add is penalised** — sell crude, stay green. (An energy-transition parable.)
+3. **Blackout-proofing is a TRAP too.** Forcing N-1 / early gas backup to kill the last ~4 blackout-days/2yr **crashes the score 70→57** by starving the delicate oil-engine cash sequencing. The rare blackouts cost less than preventing them. ⇒ resilience has a price; over-insuring is negative-EV here.
+- **Takeaway for the RL/LLM question:** the deterministic agent's "suboptimal-looking" moves (sell crude, tolerate rare blackouts) are actually score-optimal given saturation + the R/longevity weights. A good test for RL/LLM: do they *discover* these non-obvious optima, or fall for the intuitive traps?
+
 ## Engine bugs we found (contribution; see BUGS.md)
 - Oil over-credit near depletion; cross-reservoir drain vs single-reservoir credit; survey-size default 8 vs 4 (4× silent overspend). + 12 doc-vs-code drifts.
 
