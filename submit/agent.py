@@ -168,6 +168,9 @@ class Agent(ScriptedAgent):
         firm = ncoal * COAL_KW + ngas * GAS_KW
         # Build a gas peaker if the fleet can't cover peak OR for N-1 backup vs
         # plant-failure (keep 1-2 — full toolset + resilience). Capped at 3.
+        # NOTE: forcing MORE/earlier gas to kill the last ~4 blackout-days/2yr CRASHES
+        # the score (70→57) by starving the delicate oil-engine cash sequencing — so we
+        # accept the rare blackouts. (Finding: blackout-proofing costs more than it saves.)
         need_gas = (firm < self.p_margin * peak or ngas < 2) and ngas < 3
         if need_gas and t > self.p_reserve and nref >= 1:
             if self._build_gas_peaker_with_supply(t, cx, cy, w, h, occ, tiles):
@@ -216,6 +219,13 @@ class Agent(ScriptedAgent):
         if total_prod < 3.0 and nref >= 1 and self._survey_seq >= MAX_SURVEYS:
             if self._demolish_spent(state):
                 primary, cause, forecast = "demolish spent refinery/pipeline", "oil depleted, refinery idle", "cut opex, preserve cash"
+
+        # NOTE: we deliberately do NOT force full refining. Refining is power-hungry
+        # (200 kWh/bbl) → needs coal → crashes the renewable-share axis (R, 20%), while
+        # the treasury axis is already saturated (tanh past $300k). So aggressive
+        # refining LOWERS the score ~7 pts. The BFS router (above) connects what it can
+        # at drill time (partial refining for the +91% on cheap-crude scenarios) without
+        # the R-crash. "Refining is a score trap" — an energy-transition finding.
 
         self._explain(state, primary, cause, forecast)
         return None
@@ -334,6 +344,62 @@ class Agent(ScriptedAgent):
             return float(self.api.state().get("treasury", 0.0))
         except Exception:
             return 0.0
+
+    def _lay_pipeline_to_refinery(self, wx, wy, tiles, occupied, w, h, *, refinery_xy=None):
+        """OVERRIDE: BFS-route a CONTIGUOUS pipeline from the well to the refinery,
+        going AROUND obstacles. The base ScriptedAgent lays a straight L-path and
+        just SKIPS occupied cells → gaps → the well never actually connects → all
+        oil sells as cheap crude (no +91% refining). With wells spread across 5
+        reservoirs that path almost always crosses something. BFS fixes it."""
+        from collections import deque
+        if refinery_xy is None:
+            refs = [t for t in tiles if t.get("type") == "refinery"]
+            if not refs:
+                return
+            refs.sort(key=lambda t: abs(int(t["x"]) - wx) + abs(int(t["y"]) - wy))
+            refinery_xy = (int(refs[0]["x"]), int(refs[0]["y"]))
+        rx, ry = refinery_xy
+        pipes = {(int(t["x"]), int(t["y"])) for t in tiles if t.get("type") == "pipeline"}
+
+        def inb(x, y):
+            return 0 <= x < w and 0 <= y < h
+
+        def nbrs(x, y):
+            return [(x + dx, y + dy) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)) if inb(x + dx, y + dy)]
+
+        def passable(c):  # route through empty cells or existing pipeline
+            return c not in occupied or c in pipes
+        goals = {c for c in nbrs(rx, ry) if passable(c)}
+        starts = [c for c in nbrs(wx, wy) if passable(c)]
+        if not goals or not starts:
+            return
+        prev = {}
+        q = deque()
+        for c in starts:
+            prev[c] = None
+            q.append(c)
+        found = None
+        while q:
+            c = q.popleft()
+            if c in goals:
+                found = c
+                break
+            for n in nbrs(*c):
+                if n not in prev and passable(n) and n != (wx, wy) and n != (rx, ry):
+                    prev[n] = c
+                    q.append(n)
+        if found is None:
+            return  # no route possible (well sells crude rather than crash)
+        cell = found
+        while cell is not None:
+            if cell not in pipes and cell not in occupied:
+                r = self.api.build("pipeline", cell[0], cell[1])
+                if isinstance(r, dict) and r.get("ok"):
+                    occupied.add(cell)
+                    pipes.add(cell)
+                elif isinstance(r, dict) and r.get("error") == "insufficient_funds":
+                    return
+            cell = prev[cell]
 
     def _survey_anchor(self, vox, cx, cy, w, h):
         best, bs = None, 0.0
