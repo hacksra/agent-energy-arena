@@ -39,6 +39,14 @@ Drilling the best (high-perm) voxel of EACH reservoir and measuring REAL product
 - vs the old single-reservoir agent (~50s at 10yr / 62 at 2yr). **Solvency 1.0 on baseline+hormuz**, pop ~148, full 14-component city, treasury ends **+$157k** (was a −$3.5M collapse).
 - The agent now genuinely **plays the whole world**: 5 producers + 2 injectors across multiple reservoirs, refinery+pipelines, solar/wind/battery/gas/coal, houses/commercial/industrial/parks.
 
+## Reading the dashboards (so we explain them correctly to the jury)
+- **The big P&L dips are mostly CAPEX, not blackouts** — building the refinery (~$150k), drilling, and surveys are lumpy one-step spends that oil revenue then recovers. True blackout days are marked with a red dot (●). Don't call an investment a failure.
+- **Carbon/crude lines now show the live scenario** (the dashboard reads `world.state`, since `/state.config` only carries a static snapshot). On baseline they're flat by design; on Hormuz/Ukraine/COVID/economy they move (e.g. Hormuz: crude 40→~140, carbon 25→8→45).
+- **Hormuz peak treasury $3.79M** (the oil windfall, with the crude-price overlay showing why) — the headline "producer wins the supply shock" slide.
+
+## Comparison vs the scripted baseline (2-yr, 6 scenarios)
+- Our agent **wins 4/6, ties 2**: baseline 70 vs 63, grid 70 vs 60, hormuz 69 vs 65, covid 70 vs 68; ~tie economy (51) & ukraine (70). `analysis/figures/comparison.jpg`.
+
 ## Engine bugs we found (contribution; see BUGS.md)
 - Oil over-credit near depletion; cross-reservoir drain vs single-reservoir credit; survey-size default 8 vs 4 (4× silent overspend). + 12 doc-vs-code drifts.
 
