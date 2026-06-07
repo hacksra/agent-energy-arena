@@ -32,7 +32,7 @@ SURVEY_SIZE = 8            # broad discovery sweep (find reservoirs)
 HOME_SURVEY_SIZE = 4       # precise homing survey AT a reservoir → reliable estimates + 4x cheaper
 MAX_SURVEYS = 14
 PER_RESERVOIR_CAP = 3      # best-3 producers per reservoir → spread across all 5
-SURVEY_MIN_CASH = 155_652.0
+SURVEY_MIN_CASH = 160_000.0   # ES-optimized
 # discovery anchors covering the whole 32x32 map incl. EDGES (size-8 ±4 → reaches x/y=29)
 DISC_ANCHORS = [(5, 5), (16, 5), (27, 5), (5, 16), (16, 16), (27, 16), (5, 27), (16, 27), (27, 27)]
 MIN_VOXEL_OIL = 3_000.0
@@ -43,20 +43,20 @@ REFINERY_KWH_PER_BBL = 200.0
 WELL_KWH_PER_BBL = 15.0
 COAL_PROX_RADIUS = 5
 
-# defaults = search-tuned multi-reservoir "cfg19" @ 2yr over all 6 scenarios
-# (mean 68.6: base 70 / econ 58 / grid 70 / covid 70 / hormuz 74 / ukraine 70).
-# AEA_* env-overridable for re-tuning / cross-seed.
-TARGET_PRODUCERS = 9         # TAP ALL 5 reservoirs (home-and-drill, cap 3/reservoir)
+# defaults = EVOLUTION-STRATEGY-optimized config (optimize_es.py) — ES beat the
+# random-search cfg19: mean 69.4 vs 68.6 @ 2yr over all 6 scenarios. (RL-style
+# optimization of the params, per Reza's idea.) AEA_* env-overridable.
+TARGET_PRODUCERS = 10        # TAP ALL 5 reservoirs (home-and-drill, cap 3/reservoir)
 QUALITY_OILPERM = 1_729_000.0  # (legacy; _oil_engine drills best-in-reservoir, not gated)
-DRILL_MIN_CASH = 61_802.0
-REFINERY_MIN_CASH = 138_148.0  # build the +91% engine early
-BANK_RESERVE = 126_114.0     # bank cash: only grow the city above this (B)
-HAPPY_TARGET = 1.117
+DRILL_MIN_CASH = 65_842.0
+REFINERY_MIN_CASH = 136_534.0  # build the +91% engine early
+BANK_RESERVE = 132_280.0     # bank cash: only grow the city above this (B)
+HAPPY_TARGET = 1.165
 MAX_TARGET_SOLAR = 4
-POP_SOFT_CAP = 144           # right-size: enough to staff the oil, then bank (B)
-JOBS_HEADROOM = 7
+POP_SOFT_CAP = 165           # right-size: enough to staff the oil, then bank (B)
+JOBS_HEADROOM = 9
 HOUSING_HEADROOM = 7
-PROD_SETPOINT_FLOOR = 75.0
+PROD_SETPOINT_FLOOR = 64.0
 RESERVE_MARGIN = 1.25        # firm vs true peak (G)
 DECARB_CARBON = 40.0
 MAX_WIND = 3                 # full-toolset: diversify renewables (night/low-sun)
