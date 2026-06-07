@@ -2,7 +2,6 @@ import os
 from typing import Any
 
 import numpy as np
-
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
@@ -33,7 +32,10 @@ class RlMacroAgent(BaseAgent):
             self.model = None
 
         # We instantiate a dummy env to reuse its observation and macro helpers.
-        self.dummy_env = MacroEnv(api=self.api, seed=42 if seed is None else seed)
+        self.dummy_env = MacroEnv(
+            api=self.api,
+            seed=42 if seed is None else seed,
+        )
         self.vec_env = DummyVecEnv([lambda: self.dummy_env])
         self.override_days: int | None = None
 

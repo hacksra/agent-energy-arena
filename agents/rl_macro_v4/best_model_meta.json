@@ -1,0 +1,49 @@
+{
+  "agent_version": "v4",
+  "action_mode": "combo",
+  "action_names": [
+    "grow_population",
+    "secure_power",
+    "stabilize",
+    "invest_oil",
+    "do_nothing",
+    "secure_power->grow_population",
+    "grow_population->secure_power",
+    "stabilize->secure_power",
+    "secure_power->stabilize",
+    "grow_population->stabilize",
+    "stabilize->grow_population",
+    "invest_oil->secure_power"
+  ],
+  "observation_version": "preview_v1",
+  "observation_size": 40,
+  "prediction_feature_names": [
+    "preview_peak_demand_kw",
+    "preview_peak_supply_kw",
+    "preview_min_reserve_margin",
+    "preview_blackout_share",
+    "preview_brownout_share",
+    "preview_curtailment_share",
+    "preview_deficit_share",
+    "preview_night_deficit_share",
+    "preview_renewable_peak_kw",
+    "weather_solar_irradiance",
+    "weather_wind_speed_mps",
+    "active_heatwave",
+    "active_demand_surprise",
+    "active_fuel_price_shock",
+    "active_plant_failure"
+  ],
+  "policy_net_arch": {
+    "pi": [
+      128,
+      128
+    ],
+    "vf": [
+      128,
+      128
+    ]
+  },
+  "step_days": 7,
+  "game_days": 730
+}

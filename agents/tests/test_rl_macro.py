@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import shutil
+import uuid
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("gymnasium")
-pytest.importorskip("stable_baselines3")
-pytest.importorskip("langgraph")
 
 from agents.qwen_macro import tactics
-from agents.rl_macro.env import MacroEnv
+from agents.rl_macro.env import ACTION_NAMES, MacroEnv
+from agents.rl_macro.train import TrainingMetricsCallback, _ep_info_mean, _json_value
 
 
 def test_do_nothing_guardrails_do_not_spend_down_opening_treasury() -> None:
@@ -49,3 +52,106 @@ def test_step_reward_is_dense_score_delta() -> None:
 
     assert reward != 0.0
     assert terminated is False
+
+
+def test_reset_reuses_lightweight_macro_executor() -> None:
+    env = MacroEnv(step_days=7, game_days=28)
+    executor_id = id(env.macro_executor)
+
+    env.reset(seed=42)
+    env.reset(seed=43)
+
+    assert id(env.macro_executor) == executor_id
+
+
+def test_single_mode_keeps_original_action_names() -> None:
+    env = MacroEnv(step_days=7, game_days=28)
+
+    assert env.action_names == ACTION_NAMES
+    assert env.action_space.n == 5
+
+
+def test_training_metrics_callback_writes_rollout_metrics() -> None:
+    with _scratch_dir() as scratch:
+        metrics_path = scratch / "metrics.jsonl"
+        callback = TrainingMetricsCallback(str(metrics_path))
+        callback.model = _FakeModel()
+        callback.num_timesteps = 0
+        callback._on_training_start()
+        callback._on_rollout_start()
+
+        callback.locals = {
+            "infos": [
+                {"action": "grow_population", "days_stepped": 7},
+                {
+                    "action": "invest_oil",
+                    "crisis": True,
+                    "plan_changed_world": False,
+                    "days_stepped": 1,
+                },
+            ]
+        }
+        callback.num_timesteps = 2
+        callback._on_step()
+        callback._on_rollout_end()
+
+        line = metrics_path.read_text(encoding="utf-8").strip()
+
+    assert '"event": "rollout_end"' in line
+    assert '"grow_population": 1' in line
+    assert '"invest_oil": 1' in line
+    assert '"crisis_count": 1' in line
+    assert '"failed_plan_count": 1' in line
+
+
+def test_training_metrics_callback_flushes_train_losses() -> None:
+    with _scratch_dir() as scratch:
+        metrics_path = scratch / "metrics.jsonl"
+        callback = TrainingMetricsCallback(str(metrics_path))
+        callback.model = _FakeModel()
+        callback.num_timesteps = 512
+        callback._on_training_start()
+        callback._flush_train_metrics()
+
+        line = metrics_path.read_text(encoding="utf-8").strip()
+
+    assert '"event": "train_update"' in line
+    assert '"train/value_loss": 2.5' in line
+    assert '"train/approx_kl": 0.01' in line
+
+
+def test_training_metrics_helpers_convert_values() -> None:
+    assert _ep_info_mean([{"r": 1.0}, {"r": 3.0}], "r") == 2.0
+    assert _json_value(_ScalarLike(4.5)) == 4.5
+
+
+class _FakeLogger:
+    name_to_value = {
+        "train/value_loss": 2.5,
+        "train/approx_kl": 0.01,
+    }
+
+
+class _FakeModel:
+    logger = _FakeLogger()
+    ep_info_buffer = [{"r": 10.0, "l": 3}, {"r": 20.0, "l": 5}]
+
+
+class _ScalarLike:
+    def __init__(self, value: float) -> None:
+        self.value = value
+
+    def item(self) -> float:
+        return self.value
+
+
+class _scratch_dir:
+    def __init__(self) -> None:
+        self.path = Path(".scratch") / f"rl-macro-test-{uuid.uuid4().hex}"
+
+    def __enter__(self) -> Path:
+        self.path.mkdir(parents=True, exist_ok=False)
+        return self.path
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        shutil.rmtree(self.path, ignore_errors=True)

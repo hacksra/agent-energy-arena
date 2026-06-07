@@ -36,6 +36,9 @@ MAX_PRODUCERS = 2
 # Pop at which tax (~$4/capita/day) covers a second coal plant's ~$400/day
 # OPEX, so the proactive N+1 no longer triggers the fixed-cost spiral.
 N1_COAL_MIN_POP = 160
+# Solar count the deterministic renewable driver builds toward. ~12 solar
+# reaches the 50% renewable share that saturates R (worth 0.20 of the score).
+SOLAR_CAP = 14
 
 
 class OpenAIFlexibleAgent(LangGraphAgent):
@@ -73,16 +76,12 @@ class OpenAIFlexibleAgent(LangGraphAgent):
                 continue
             survivors.append(call)
 
-        # Crisis cadence: 1-day to react during stress, 7-day when stable.
+        # Crisis cadence: 1-day only on a real/imminent power shortfall (the one
+        # thing worth reacting to fast), otherwise 7-day. No blanket early window
+        # and no cash trigger, so a stable city never crawls at 1-day.
         obs = state.get("obs") or {}
-        events = obs.get("active_events") or []
-        treasury = float(obs.get("treasury", 0.0))
-        day = int(obs.get("day", 0))
-        burn = tactics.daily_burn(obs)
-        if events or tactics.power_short(obs) or day < 30 or (burn > 0 and treasury < 150_000):
-            step_days = 1
-        else:
-            step_days = 7
+        crisis = tactics.power_short(obs) or tactics.observed_outage(obs)
+        step_days = 1 if crisis else 7
 
         remaining = max(1, state.get("game_days", 0) - state.get("day", 0))
         step_days = min(step_days, remaining)
@@ -100,6 +99,12 @@ class OpenAIFlexibleAgent(LangGraphAgent):
         obs = state.get("obs") or {}
         self._refresh_occupied(obs)
         self._refresh_setpoints(obs)
+
+        # Deterministic renewable-share driver. R is 0.20 of the score and must
+        # not depend on the LLM remembering to build solar (it usually doesn't).
+        # Runs before the skills so it claims its cash via _turn_spent.
+        with contextlib.suppress(Exception):
+            self._ensure_renewables(obs)
 
         for call in state.get("survivors") or []:
             if call.name == "skill_grow_population":
@@ -192,8 +197,23 @@ class OpenAIFlexibleAgent(LangGraphAgent):
         ):
             return
         # Renewable-share lever once power is comfortable.
-        if counts.get("solar_farm", 0) < 12:
+        if counts.get("solar_farm", 0) < SOLAR_CAP:
             self._build_perimeter("solar_farm", obs, tier="speculative")
+
+    def _ensure_renewables(self, obs: dict[str, Any]) -> None:
+        """Deterministic renewable-share driver — build solar toward SOLAR_CAP.
+
+        R (0.20 of the score) saturates at 50% renewable share, but the LLM does
+        not reliably build solar, and ``secure_power`` reaches its solar branch
+        only when power is not short. Banking solar early (while cash is healthy,
+        before any blackout) secures R: the served-kWh ratio accumulates across
+        all 730 days even if the city later stalls.
+        """
+        if tactics.counts_by_type(obs).get("solar_farm", 0) >= SOLAR_CAP:
+            return
+        for _ in range(2):  # a couple per turn; the speculative cash floor stops it
+            if not self._build_perimeter("solar_farm", obs, tier="speculative"):
+                break
 
     def _skill_stabilize(self, obs: dict[str, Any]) -> None:
         # Cut the single worst money-loser, else grow cheap revenue. Only

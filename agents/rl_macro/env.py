@@ -5,11 +5,10 @@ import numpy as np
 from gymnasium import spaces
 
 from agents.api_client import ApiClient
-from agents.llm import MockLLM
 from agents.qwen_macro import tactics
-from agents.qwen_macro.agent import QwenMacroAgent
+from agents.rl_macro.executor import MacroExecutor
 from world.scoring import compute_score
-
+from world.sim import StepSummary, World
 
 ACTION_NAMES = (
     "grow_population",
@@ -43,33 +42,24 @@ class MacroEnv(gym.Env):
         if api is None:
             from dataclasses import replace
 
-            from fastapi.testclient import TestClient
-
-            from world.api import create_app
             from world.config import load_config
-            from world.sim import World
 
             config = replace(load_config(), game_days=game_days)
-            self.api = ApiClient(
-                transport=TestClient(
-                    create_app(world=World(config=config, seed_starter_grid=True))
-                )
-            )
+            self.api = DirectWorldClient(World(config=config, seed_starter_grid=True))
         else:
             self.api = api
 
         self.seed_val = int(seed)
         self.step_days = step_days
         self.game_days = game_days
+        self.action_names = ACTION_NAMES
         self.starting_cash = 0.0
         self.prev_score = 0.0
         self.snapshots: list[dict[str, float]] = []
 
-        # Reuse Qwen's deterministic builders only. MockLLM avoids constructing
-        # provider clients in vectorized RL workers.
-        self.macro_executor = self._new_macro_executor()
+        self.macro_executor = MacroExecutor(self.api)
 
-        self.action_space = spaces.Discrete(5)
+        self.action_space = spaces.Discrete(len(ACTION_NAMES))
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(25,), dtype=np.float32
         )
@@ -84,7 +74,6 @@ class MacroEnv(gym.Env):
             self.seed_val = int(self.np_random.integers(0, 2**31 - 1))
 
         self.api.reset(seed=self.seed_val)
-        self.macro_executor = self._new_macro_executor()
         obs = self.api.state()
 
         self.starting_cash = float(
@@ -92,7 +81,7 @@ class MacroEnv(gym.Env):
         )
         self.prev_score = 0.0
         self.snapshots = []
-        self._reset_executor_state()
+        self.macro_executor.reset()
         return self._make_obs(obs), {}
 
     def step(self, action: int) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
@@ -101,7 +90,9 @@ class MacroEnv(gym.Env):
         override_days = self._run_guardrails()
 
         obs = self.api.state()
-        days_to_step = override_days if override_days is not None else self.step_days
+        days_to_step = self.step_days
+        if override_days is not None:
+            days_to_step = override_days
         remaining = max(1, self._active_game_days(obs) - int(obs.get("day", 0)))
         days_to_step = min(days_to_step, remaining)
 
@@ -125,14 +116,6 @@ class MacroEnv(gym.Env):
             "score": score,
             "action": action_name,
         }
-
-    def _new_macro_executor(self) -> QwenMacroAgent:
-        return QwenMacroAgent(self.api, seed=self.seed_val, llm=MockLLM([]))
-
-    def _reset_executor_state(self) -> None:
-        self.macro_executor._occupied = set()
-        self.macro_executor._last_survey_day = -999
-        self.macro_executor._survey_seq = 0
 
     def _execute_macro(self, action: int) -> str:
         if action < 0 or action >= len(ACTION_NAMES):
@@ -249,3 +232,63 @@ class MacroEnv(gym.Env):
             oil_ready,
         ]
         return np.array(vec, dtype=np.float32)
+
+
+class DirectWorldClient:
+    """Fast in-process API surface for RL rollouts.
+
+    The app-facing `ApiClient` intentionally goes through FastAPI so agents,
+    UI play, and tests all share the HTTP contract. PPO calls this surface
+    hundreds of thousands of times per training run; avoiding TestClient and
+    action-log writes keeps rollout collection from stalling in framework
+    overhead.
+    """
+
+    def __init__(self, world: World) -> None:
+        self.world = world
+
+    def state(self) -> dict[str, Any]:
+        return self.world.state_dict()
+
+    def reset(self, seed: int | None = None, *, scenario: str | None = None) -> dict[str, Any]:
+        if scenario is not None:
+            raise RuntimeError("DirectWorldClient does not support scenario loading")
+        self.world.reset(seed=seed)
+        return {
+            "ok": True,
+            "treasury_after": self.world.state.treasury,
+            "result": {"seed": self.world.state.seed, "day": 0},
+        }
+
+    def step(self, days: int = 7) -> dict[str, Any]:
+        summary = self.world.step(days=days)
+        return self._step_response(summary)
+
+    def build(self, tile_type: str, x: int, y: int) -> dict[str, Any]:
+        return self.world.build(tile_type, x, y)
+
+    def demolish(self, x: int, y: int) -> dict[str, Any]:
+        return self.world.demolish(x, y)
+
+    def survey(self, x: int, y: int, size: int = 8) -> dict[str, Any]:
+        return self.world.survey(x, y, size)
+
+    def drill(self, x: int, y: int, target_z: int, well_type: str = "production") -> dict[str, Any]:
+        return self.world.drill(x, y, target_z, well_type)
+
+    def control_well(self, well_id: str, rate_bbl_day: float) -> dict[str, Any]:
+        return self.world.control_well(well_id, rate_bbl_day)
+
+    def control_refinery(self, refinery_id: str, rate_bbl_day: float) -> dict[str, Any]:
+        return self.world.control_refinery(refinery_id, rate_bbl_day)
+
+    def reservoirs(self, *, min_oil: float = 0.0, top_k: int = 100) -> dict[str, Any]:
+        return self.world.reservoirs(min_oil=min_oil, top_k=top_k)
+
+    def _step_response(self, summary: StepSummary) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "day_completed": summary.day_completed,
+            "summary": summary.summary,
+            "treasury_after": summary.treasury_after,
+        }

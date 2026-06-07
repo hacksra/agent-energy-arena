@@ -1,0 +1,19 @@
+{
+  "action_mode": "combo",
+  "action_names": [
+    "grow_population",
+    "secure_power",
+    "stabilize",
+    "invest_oil",
+    "do_nothing",
+    "secure_power->grow_population",
+    "grow_population->secure_power",
+    "stabilize->secure_power",
+    "secure_power->stabilize",
+    "grow_population->stabilize",
+    "stabilize->grow_population",
+    "invest_oil->secure_power"
+  ],
+  "step_days": 7,
+  "game_days": 730
+}
