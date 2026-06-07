@@ -1,5 +1,15 @@
 # Presentation notes — verified facts & findings (for the deck)
 
+## ⭐ JUDGING CRITERIA (drives EVERYTHING — score is secondary)
+1. **Relevancy to "coding to net-zero"** — did we make solutions more sustainable / energy-efficient / low-carbon? **Use a benchmark/baseline** (time, LOC, #computers, score...). → our renewable-share R, decarbonisation, refining-trap (fossil value-add penalised), CCS + geothermal contributions, carbon dynamics, deterministic-vs-RL-vs-LLM benchmark.
+2. **Understandable** — problem + solution communicated to a GENERAL audience. → lead with the energy-transition *parables* (restraint beats extraction; refining is a carbon trap; the Hormuz windfall; dependence-is-risk), not code.
+3. **Presentation + demo quality** — was there a demo? engaging? flowed? → the dashboards, the city-boom GIF, the LLM crisis-manager narration, the CCS quake demo.
+4. **Effort/ideas count even WITHOUT a perfect solution** — what we tried, why it failed, what we'd do differently. → we have a LOT: 3 agent paradigms + ES + CCS + geothermal + 3 real-world scenarios + a bug audit + honest negative results (refining/blackout traps, LLM can't beat tuned). This is our strength.
+- **Strategic implication:** stop chasing +1 score point. Invest remaining effort in the NET-ZERO NARRATIVE, the DEMO, and framing our (many) honest findings. A benchmark/baseline is required — we have several.
+- **Judges' default agent:** `agents/langgraph_agent/` using **Llama-3.3-70B hosted as NIM** (we used local qwen2.5:7b via Ollama — note the difference; our findings are model-agnostic). General refs: RULES.md, API.md.
+
+
+
 Running log of *fact-checked* claims we can present. Each is grounded in the code or a measured run.
 
 ## Scoring (world/scoring.py, verified)
@@ -68,6 +78,10 @@ Drilling the best (high-perm) voxel of EACH reservoir and measuring REAL product
 - **RL/Evolution Strategy for param optimization → a REAL win.** `optimize_es.py` (a (1+λ)-ES, the OpenAI-ES family) starts from the random-search cfg19 and improves it: **mean 68.6 → ~69 (hormuz 74 → 76).** ES beats uniform random search by concentrating samples near the incumbent + annealing σ. This is "learning to tune the params," and it's now the baked config. ⇒ **RL helps as the optimizer.**
 - **LLM as a CRISIS MANAGER (failure-only) → safe but neutral.** Found + fixed a real bug: the LLM patched module constants but the core reads instance attrs (`self.p_*`) → overrides were dead no-ops (that's why it "tied"). After fixing it, a general LLM controller *hurts* (deviates from the tuned optimum: baseline 70→67). So we restrict the LLM to act **only in a failure state** (blackout / near-insolvency) — then nominal turns stay the optimal deterministic core (baseline 69.6 = deterministic, no harm) and the LLM steers recovery in crises. Net score on the failure scenario: unchanged (the deterministic rescue is already near-optimal). ⇒ **the LLM's real value here is safe crisis-handling + decision narration, not beating the tuned score.**
 - **The honest headline (great for an AI jury):** on this low-dimensional, well-structured objective, **search/ES-tuned deterministic dominates**; RL/ES adds a marginal edge as the *optimizer*; the LLM can't beat it on score but is a safe crisis-manager/narrator. We tested all three paradigms rigorously rather than assuming the fashionable one wins.
+
+### Generalisation test (the LLM's last hope) — also lost, honestly:
+- Built `scenarios/netzero_mandate.py` (carbon 25→200/t, a HELD-OUT net-zero scenario NOT in the tune set). On it: **deterministic 71.4 vs adaptive-LLM 69.2.** The fixed config's carbon-responsive decarb trigger already maxes renewable share (R=1.00), so it **generalises well** — the LLM can't beat it even on novel conditions. ⇒ The deterministic isn't just over-fit to the tuned scenarios; it's genuinely robust.
+- **Why this is a STRONG result, not a failure (judging criteria #1+#4):** we benchmarked deterministic vs RL(fitted-Q) vs RL(ES) vs LLM(controller) vs LLM(crisis) vs LLM(novel-scenario) — a rigorous, honest comparison. The takeaway ("simple, well-engineered, carbon-aware heuristics + light ES tuning beat heavyweight RL/LLM here, and here's exactly why") is more credible + more interesting than "we used an LLM because it's trendy."
 
 ## Engine bugs we found (contribution; see BUGS.md)
 - Oil over-credit near depletion; cross-reservoir drain vs single-reservoir credit; survey-size default 8 vs 4 (4× silent overspend). + 12 doc-vs-code drifts.
