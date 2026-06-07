@@ -85,7 +85,7 @@ class QwenMacroAgent(LangGraphAgent):
         self._refresh_occupied(obs)
         self._refresh_setpoints(obs)
 
-        macro = state.get("macro")  # type: ignore[typeddict-item]
+        macro = state.get("macro")
         if macro not in _MACRO_NAMES:
             # Weak-model fallback: never a no-op turn.
             macro = "secure_power" if tactics.power_short(obs) else "grow_population"
@@ -139,22 +139,20 @@ class QwenMacroAgent(LangGraphAgent):
         cap = int(obs.get("housing_capacity", 0))
         jobs = int(obs.get("jobs_total", 0))
         # Park first if happiness is sagging or there are none.
-        if counts.get("park", 0) < max(1, counts.get("house", 0) // 3):
-            if self._build_road_adj("park", obs, tier="revenue"):
-                return
-        if cap <= pop + 24:  # housing headroom
-            if self._build_road_adj("house", obs, tier="revenue"):
-                return
-        if jobs <= pop + 24:  # jobs headroom → commercial (also income)
-            if self._build_road_adj("commercial", obs, tier="revenue"):
-                return
+        if counts.get("park", 0) < max(1, counts.get("house", 0) // 3) and self._build_road_adj(
+            "park", obs, tier="revenue"
+        ):
+            return
+        if cap <= pop + 24 and self._build_road_adj("house", obs, tier="revenue"):
+            return
+        if jobs <= pop + 24 and self._build_road_adj("commercial", obs, tier="revenue"):
+            return
         self._build_road_adj("road", obs, tier="revenue")  # extend for next turn
 
     def _macro_secure_power(self, obs: dict[str, Any]) -> None:
         counts = tactics.counts_by_type(obs)
-        if tactics.power_short(obs):
-            if self._build_road_adj("coal_plant", obs, tier="emergency"):
-                return
+        if tactics.power_short(obs) and self._build_road_adj("coal_plant", obs, tier="emergency"):
+            return
         # Renewable-share lever once power is comfortable and cash is healthy.
         if counts.get("solar_farm", 0) < 12:
             self._build_perimeter("solar_farm", obs, tier="speculative")
@@ -203,9 +201,12 @@ class QwenMacroAgent(LangGraphAgent):
                     self._occupied.add((x, y))
             return
         # Producer exists: add refinery only with power headroom for its load.
-        if counts.get("refinery", 0) == 0 and not tactics.power_short(obs):
-            if tactics.can_spend(obs, 150_000, tier="speculative"):
-                self._build_refinery_and_pipe(obs)
+        if (
+            counts.get("refinery", 0) == 0
+            and not tactics.power_short(obs)
+            and tactics.can_spend(obs, 150_000, tier="speculative")
+        ):
+            self._build_refinery_and_pipe(obs)
 
     # -- Build helpers ----------------------------------------------------
 

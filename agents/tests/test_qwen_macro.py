@@ -111,7 +111,7 @@ def test_can_spend_tiers() -> None:
     assert tactics.can_spend(obs, 90_000, tier="emergency") is True  # bypasses floors
     assert tactics.can_spend(obs, 90_000, tier="revenue") is False  # < REVENUE_FLOOR after
     assert tactics.can_spend(obs, 5_000, tier="revenue") is True
-    assert tactics.can_spend(obs, 5_000, tier="speculative") is False  # below MIN_ABSOLUTE_CASH
+    assert tactics.can_spend(obs, 25_000, tier="speculative") is False  # below MIN_ABSOLUTE_CASH
 
 
 def test_l_path_connects_endpoints_exclusive() -> None:

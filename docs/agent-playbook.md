@@ -187,3 +187,20 @@ and jobs headroom; negative deltas unclamped. Idle out-migration shrinks pop
   agent read it at runtime — `qwen_macro` should.
 - `/forecast` (24h supply/demand) and `world.preview.preview_next_day` give
   deterministic next-day projections — the basis for the blackout guard.
+
+## Running qwen_macro (Ollama / WSL)
+
+The agent reads its model from env (`make_llm_from_env`):
+
+```bash
+export LLM_PROVIDER=ollama
+export OLLAMA_MODEL=qwen3.5:9b          # must support tool-calling
+# export OLLAMA_BASE_URL=http://localhost:11434   # if non-default
+
+python evaluate.py --agent agents.qwen_macro.agent --seed 777 \
+  --scenario scenarios.baseline --days 730
+python autopsy.py                        # autopsy the newest run
+python evaluate_batch.py --agent agents.qwen_macro.agent   # full sweep
+```
+
+Offline (no Ollama) sanity: `python -m pytest agents/tests/test_qwen_macro.py -v`.
