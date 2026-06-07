@@ -43,13 +43,17 @@ ag = AgentCls(api, seed=42)
 s = api.state()
 W = int(s["config"]["world_w"]); H = int(s["config"]["world_h"])
 gd = min(DAYS, int(s["config"].get("active_game_days", 3650)))
-days, treas, pop, happy, rshare, netpnl, carbon = [], [], [], [], [], [], []
+days, treas, pop, happy, rshare, netpnl, carbon, crude, bh_list = [], [], [], [], [], [], [], [], []
 peak = {"pop": 0, "treas": 0}; prev = s["treasury"]
 while s["day"] < gd:
     ag.act(s); d = max(1, min(7, ag.next_step_days(s))); api.step(days=d); s = api.state()
     ct = float(s.get("cumulative_total_served_kwh", 0)); cr = float(s.get("cumulative_renewable_served_kwh", 0))
     days.append(s["day"]); treas.append(s["treasury"]); pop.append(s["population"]); happy.append(s.get("happiness", 0))
-    rshare.append(cr / ct if ct > 0 else 0); carbon.append(s["config"].get("carbon_price", 25))
+    rshare.append(cr / ct if ct > 0 else 0)
+    # LIVE scenario prices (config carbon_price is a static snapshot; the scenario mutates world.state)
+    carbon.append(float(world.state.carbon_price))
+    crude.append(float(world.state.crude_price_usd_per_bbl))
+    bh_list.append(float((s.get("today") or {}).get("blackout_hours", 0) or 0))
     netpnl.append((s["treasury"] - prev) / d); prev = s["treasury"]
     peak["pop"] = max(peak["pop"], s["population"]); peak["treas"] = max(peak["treas"], s["treasury"])
 
@@ -91,8 +95,14 @@ line(gs[0, 2], treas, "Treasury $ (30% axis)", "#e63946", 0)
 line(gs[1, 2], rshare, "Renewable share (20%, cap .5)", "#f4a000", 0.5)
 line(gs[2, 0], pop, "Population (30%, target 400)", "#4a90e2", 400)
 line(gs[2, 1], happy, "Happiness (gates pop)", "#2eb872", 1.0)
-axp = line(gs[2, 2], netpnl, "Daily net P&L $/day", "#7b2cbf", 0)
-axc = axp.twinx(); axc.plot(days, carbon, color="#444", lw=0.9, ls=":"); axc.set_ylabel("carbon $/t", fontsize=8)
+axp = line(gs[2, 2], netpnl, "Daily P&L $/day (●=blackout; big dips w/o ● = CAPEX)", "#7b2cbf", 0)
+bo = [(dd, pp) for dd, pp, bb in zip(days, netpnl, bh_list) if bb > 0]
+if bo:
+    axp.scatter([d for d, _ in bo], [p for _, p in bo], color="#d00000", s=22, zorder=5)
+axc = axp.twinx()
+axc.plot(days, carbon, color="#444", lw=1.1, ls=":", label="carbon $/t")
+axc.plot(days, crude, color="#1565c0", lw=1.1, ls=":", label="crude $/bbl")
+axc.set_ylabel("carbon $/t · crude $/bbl", fontsize=7); axc.legend(fontsize=6, loc="lower right")
 
 fig.suptitle(f"{AGENT} — {SCEN.split('.')[-1]} (seed 42) | peak pop {peak['pop']} · peak \\${peak['treas']:,.0f} · "
              f"final pop {pop[-1]} \\${treas[-1]:,.0f} | {len(evt_days)} scenario events", fontsize=13)
