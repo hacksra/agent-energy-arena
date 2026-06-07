@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from agents.api_client import ApiClient
@@ -31,9 +32,14 @@ def _play(seed: int = 42) -> World:
     return world
 
 
-def test_scripted_completes_full_game() -> None:
+@pytest.fixture(scope="module")
+def played_world() -> World:
+    return _play(seed=42)
+
+
+def test_scripted_completes_full_game(played_world: World) -> None:
     """3650-day game runs to completion without crashing."""
-    world = _play(seed=42)
+    world = played_world
     assert world.day == world.config.game_days
     # Pop and treasury are real numbers (no NaN bleed-through).
     # population is float-typed on WorldState (happiness-population-driver #01);
@@ -42,12 +48,12 @@ def test_scripted_completes_full_game() -> None:
     assert world.state.population >= 0
 
 
-def test_scripted_is_deterministic_across_runs() -> None:
+def test_scripted_is_deterministic_across_runs(played_world: World) -> None:
     """Two runs on the same seed produce identical final state.
 
     This wraps both world-level determinism (no rogue RNG) and agent-level
     determinism (no time-dependent or hash-based ordering)."""
-    a = _play(seed=42)
+    a = played_world
     b = _play(seed=42)
     assert a.state.population == b.state.population
     assert a.state.treasury == b.state.treasury
@@ -59,7 +65,7 @@ def test_scripted_is_deterministic_across_runs() -> None:
     assert len(a.state.wells) == len(b.state.wells)
 
 
-def test_scripted_matches_committed_baseline() -> None:
+def test_scripted_matches_committed_baseline(played_world: World) -> None:
     """Re-run the scripted agent on seed 42 and assert (P, T) are within 5% of
     the committed `agents/tests/scripted_seed_42.json`. If the agent's strategy
     is changed intentionally, regenerate the baseline via:
@@ -71,7 +77,7 @@ def test_scripted_matches_committed_baseline() -> None:
     p_ref = float(payload["p_ref"])
     t_ref = float(payload["t_ref"])
 
-    world = _play(seed=42)
+    world = played_world
     P_actual = float(world.state.population)
     T_actual = float(world.state.treasury) - float(world.config.starting_cash)
 
@@ -86,10 +92,10 @@ def test_scripted_matches_committed_baseline() -> None:
     )
 
 
-def test_scripted_builds_batteries_when_renewables_exist() -> None:
+def test_scripted_builds_batteries_when_renewables_exist(played_world: World) -> None:
     """balance-upgrade-p0 #02: agent builds 2-4 batteries on a seed where
     solar/wind exists and treasury permits."""
-    world = _play(seed=42)
+    world = played_world
     n_battery = sum(1 for t in world.state.tiles if t.type == "battery")
     n_renewable = sum(1 for t in world.state.tiles if t.type in ("solar_farm", "wind_turbine"))
     # Seed-42 bootstrap places 4 solar farms — battery target = min(4, 4//2) = 2.
@@ -122,7 +128,7 @@ def test_bootstrap_places_park_within_cheb2_of_every_house() -> None:
         assert nearby, f"house at ({h.x}, {h.y}) has no park within cheb-2"
 
 
-def test_scripted_pop_floor_matches_committed_baseline() -> None:
+def test_scripted_pop_floor_matches_committed_baseline(played_world: World) -> None:
     """The scripted agent's final pop on seed 42 stays within 20% of the
     committed baseline. Smoke floor is 0.8 * committed P_ref so a minor
     calibration shift doesn't break CI.
@@ -140,17 +146,17 @@ def test_scripted_pop_floor_matches_committed_baseline() -> None:
     payload = json.loads(BASELINE_PATH.read_text())
     p_ref = float(payload["p_ref"])
     assert p_ref >= 0, f"committed baseline must have non-negative population (p_ref={p_ref})"
-    world = _play(seed=42)
+    world = played_world
     assert float(world.state.population) >= 0.8 * p_ref, (
         f"pop regression: actual={world.state.population}, floor={0.8 * p_ref}"
     )
 
 
-def test_baseline_regeneration_byte_identical() -> None:
+def test_baseline_regeneration_byte_identical(played_world: World) -> None:
     """Two consecutive baseline-regeneration runs produce byte-identical
     JSON content. Guards the determinism contract that score reproduction
     rests on."""
-    a = _play(seed=42)
+    a = played_world
     b = _play(seed=42)
     payload_a = {
         "seed": 42,
