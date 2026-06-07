@@ -194,7 +194,7 @@ The agent reads its model from env (`make_llm_from_env`):
 
 ```bash
 export LLM_PROVIDER=ollama
-export OLLAMA_MODEL=qwen3.5:9b          # must support tool-calling
+export OLLAMA_MODEL=qwen3.5:4b          # must support tool-calling
 # export OLLAMA_BASE_URL=http://localhost:11434   # if non-default
 
 python evaluate.py --agent agents.qwen_macro.agent --seed 777 \
