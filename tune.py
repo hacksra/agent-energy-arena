@@ -10,24 +10,26 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 ROOT = "/home/rn2038/Projects/EAGE2026/repos/agent-energy-arena"
 PY = "/home/rn2038/anaconda3/envs/eage2026/bin/python"
-SCENARIOS = ["scenarios.baseline", "scenarios.economy_stress", "scenarios.grid_stress"]
-DAYS = 1825   # long horizon: captures the full carbon ratchet (cap 3) + late-game collapse
+SCENARIOS = ["scenarios.baseline", "scenarios.economy_stress", "scenarios.grid_stress",
+             "scenarios.covid", "scenarios.hormuz", "scenarios.ukraine"]
+DAYS = 730   # 2-year horizon (the longevity target + the user's eval horizon)
 SEED = 42
-N = 30
+N = 28
 WORKERS = 16
 
-SPACE = {
-    "AEA_RESERVE": (60000, 250000, "f"),
-    "AEA_POP_SOFT_CAP": (120, 260, "i"),
-    "AEA_TARGET_PRODUCERS": (2, 5, "i"),
+SPACE = {  # multi-reservoir home-and-drill engine knobs
+    "AEA_RESERVE": (60000, 200000, "f"),
+    "AEA_POP_SOFT_CAP": (120, 240, "i"),
+    "AEA_TARGET_PRODUCERS": (4, 10, "i"),
+    "AEA_RES_CAP": (1, 3, "i"),
+    "AEA_SURVEY_CASH": (60000, 160000, "f"),
     "AEA_HAPPY_TARGET": (1.05, 1.20, "ff"),
-    "AEA_MAX_SOLAR": (1, 6, "i"),
-    "AEA_JOBS_HEADROOM": (2, 16, "i"),
-    "AEA_HOUSING_HEADROOM": (4, 20, "i"),
-    "AEA_PROD_SETPOINT": (50, 120, "f"),
-    "AEA_REFINERY_MIN_CASH": (160000, 260000, "f"),
-    "AEA_QUALITY_OILPERM": (300000, 2000000, "f"),
-    "AEA_DRILL_MIN_CASH": (70000, 130000, "f"),
+    "AEA_MAX_SOLAR": (2, 6, "i"),
+    "AEA_JOBS_HEADROOM": (2, 14, "i"),
+    "AEA_HOUSING_HEADROOM": (6, 20, "i"),
+    "AEA_PROD_SETPOINT": (60, 130, "f"),
+    "AEA_REFINERY_MIN_CASH": (120000, 200000, "f"),
+    "AEA_DRILL_MIN_CASH": (50000, 110000, "f"),
 }
 rng = random.Random(7)
 
