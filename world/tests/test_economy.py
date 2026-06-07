@@ -704,6 +704,16 @@ def test_carbon_price_resets_back_to_25_after_mutation():
     assert w.state.carbon_price == 25.0
 
 
+def test_state_dict_config_carbon_price_tracks_mutable_state():
+    """Agents read carbon_price from /state.config, so it must reflect events."""
+    w = World()
+    w.reset(seed=42)
+
+    w.state.carbon_price = 75.0
+
+    assert w.state_dict()["config"]["carbon_price"] == pytest.approx(75.0)
+
+
 def test_daily_emissions_t_zero_with_no_sources():
     w = World()
     w.reset(seed=42)

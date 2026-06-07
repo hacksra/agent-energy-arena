@@ -53,6 +53,14 @@ Other arguments:
 --metrics                     # adds an llm_metrics block to the result line
 ```
 
+Batch robustness sweep across the shipped scenarios and five fixed seeds:
+
+```bash
+python evaluate_batch.py --agent agents.robust.agent
+```
+
+The batch wrapper prints one JSON line per run plus aggregate score summaries by scenario and overall. Override the mini-benchmark with `--seeds ...`, `--scenarios ...`, `--days N`, and optional `--json-out runs/batch-report.json`.
+
 Every run writes a folder under `runs/{run_id}` (named `eval-<timestamp>` from `evaluate.py`). `runs/` is gitignored; one folder per session:
 
 | File | Contents |

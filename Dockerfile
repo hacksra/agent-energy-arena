@@ -6,11 +6,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=0
 
-# Runtime deps for both `world` and `agent` services.  httpx powers the
-# agent's live-HTTP transport; the rest are world deps.
+# Runtime deps for both `world` and `agent` services. httpx powers the
+# agent's live-HTTP transport; python-dotenv loads local env files for
+# world.api/evaluate.py; the rest are world deps.
 COPY pyproject.toml ./
 RUN pip install --upgrade pip setuptools wheel && \
-    pip install fastapi 'uvicorn[standard]' numpy pydantic httpx
+    pip install fastapi 'uvicorn[standard]' numpy pydantic httpx python-dotenv
 
 COPY world ./world
 COPY agents ./agents

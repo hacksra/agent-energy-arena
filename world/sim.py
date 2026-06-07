@@ -795,7 +795,7 @@ class World:
                 "game_days": c.game_days,
                 "manual_game_days": c.manual_game_days,
                 "ticks_per_day": c.ticks_per_day,
-                "carbon_price": c.carbon_price,
+                "carbon_price": s.carbon_price,
                 "starting_cash": c.starting_cash,
                 "starting_pop": c.starting_pop,
                 "session": self.session,
