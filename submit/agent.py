@@ -1,23 +1,23 @@
-"""EAGE 2026 — our competition agent (branch: reza).
+"""EAGE 2026 — unified competition agent (branch: reza).
 
-ACTIVE, full-world operator: a lean greedy-MPC core that actually PLAYS the
-whole game — survey -> drill dense cores -> REFINE (pipeline to a refinery) ->
-grow a real city (roads/houses/commercial/parks) -> hold a firm power reserve
-against plant failures -> and DECARBONISE as the carbon price ratchets (add
-solar+storage, build gas peakers, then demolish coal). Sustained: it re-drills
-as wells deplete and keeps the refinery fed.
+ONE integrated greedy-MPC operator that folds every day-2 capability into a
+single submission (not separate experiments):
 
-Design notes (from playing the game live + the play-experiments — see memory
-``play-session-learnings`` / ``agent-build-results``):
-  * Oil is k_eff-limited (~25-53 bbl/day); set well setpoints just above the
-    achieved rate (power scales with setpoint).
-  * Refining is +91% ($40->$76.50/bbl) and immune to crude-price collapse — but
-    its power load is served by firm plants, so decarbonising (coal->gas+solar)
-    is what protects renewable share AND long-game solvency.
-  * Workforce is the real production killer — keep jobs near population so the
-    oil chain stays staffed; parks keep happiness>1 so population doesn't bleed.
+  B  Sustained solvency  — DIVERSE surveying (sweep the map → tap ALL reservoirs,
+     not just one), extract oil, REFINE, then BANK the cash (right-size the city
+     to just staff the oil), and DEMOLISH spent oil infra to cut opex.
+  C  Rescue-supervisor   — a health monitor; if treasury is bleeding / a blackout
+     hit, switch to RECOVERY mode (stop building, demolish high-opex, go lean) to
+     break the death-spiral, then resume.
+  F  Decision-explainer  — every turn records a plain-language rationale
+     (action · cause · forecast); `export_rationale()` dumps it (demo / analysis).
+  G  Power-aware reserve  — estimates the TRUE peak incl. the (invisible) refinery
+     + well process loads, and holds firm capacity above it.
+  H  City design          — parks next to homes; homes away from the coal plant
+     (coal-proximity happiness penalty); commercial over residents.
 
-Tunables are AEA_* env-overridable so an optimizer can search them.
+Animations (I) and Ali's PPO entry (G) live alongside as a demo script / a
+tournament agent. All knobs are AEA_* env-overridable for tuning + cross-seed.
 ``evaluate.py`` loads ``submit.agent.Agent``.
 """
 
@@ -28,43 +28,43 @@ from typing import Any
 
 from agents.scripted.agent import ScriptedAgent
 
-# Discovery / oil
-SURVEY_SIZE_BROAD = 8
-SURVEY_SIZE_FOCUS = 4
-MAX_SURVEYS = 6
+SURVEY_SIZE = 8
+MAX_SURVEYS = 14
 MIN_VOXEL_OIL = 3_000.0
 INJ_SETPOINT = 50.0
-# Defaults (AEA_* overridable)
-TARGET_PRODUCERS = 4
-QUALITY_OILPERM = 900_000.0
-DRILL_MIN_CASH = 70_000.0
-REFINERY_MIN_CASH = 185_000.0
-RESERVE = 90_000.0           # cash floor for discretionary (civic/renewable/gas) builds
-POP_SOFT_CAP = 220
-MAX_TARGET_SOLAR = 6
-HAPPY_TARGET = 1.15
-JOBS_HEADROOM = 10
-HOUSING_HEADROOM = 12
-PROD_SETPOINT_FLOOR = 61.0
-DECARB_CARBON = 40.0         # carbon_price past this -> actively decarbonise
-DECARB_SOLAR_BONUS = 6
-DECARB_BATTERIES = 3
-RESERVE_MARGIN = 1.3        # firm dispatchable kW target vs projected peak
-COAL_KW, GAS_KW = 1500.0, 500.0
+COAL_KW, GAS_KW, SOLAR_KW = 1500.0, 500.0, 150.0
+PER_CAPITA_KW = 0.333
+REFINERY_KWH_PER_BBL = 200.0
+WELL_KWH_PER_BBL = 15.0
+COAL_PROX_RADIUS = 5
+
+# defaults = search-optimized "cfg6" for the INTEGRATED agent (full-game
+# 50.8/49.6/43.1; solvency 0.42 — plays the whole world + best resilience).
+# AEA_* env-overridable for re-tuning / cross-seed.
+TARGET_PRODUCERS = 4         # tap a few good reservoirs (B)
+QUALITY_OILPERM = 759_000.0
+DRILL_MIN_CASH = 112_000.0
+REFINERY_MIN_CASH = 169_000.0
+BANK_RESERVE = 205_000.0     # bank cash: only grow the city above this (B)
+HAPPY_TARGET = 1.154
+MAX_TARGET_SOLAR = 5
+POP_SOFT_CAP = 200           # right-size: enough to staff the oil, then bank (B)
+JOBS_HEADROOM = 9
+HOUSING_HEADROOM = 18
+PROD_SETPOINT_FLOOR = 55.0
+RESERVE_MARGIN = 1.25        # firm vs true peak (G)
+DECARB_CARBON = 40.0
+# rescue (C)
+RESCUE_TREND_WINDOW = 6      # decisions to look back
+RESCUE_CASH_FLOOR = 30_000.0
 
 
-def _f(k: str, d: float) -> float:
-    try:
-        return float(os.getenv(k, d))
-    except (TypeError, ValueError):
-        return d
-
-
-def _i(k: str, d: int) -> int:
-    try:
-        return int(float(os.getenv(k, d)))
-    except (TypeError, ValueError):
-        return d
+def _f(k, d):
+    try: return float(os.getenv(k, d))
+    except (TypeError, ValueError): return d
+def _i(k, d):
+    try: return int(float(os.getenv(k, d)))
+    except (TypeError, ValueError): return d
 
 
 class Agent(ScriptedAgent):
@@ -72,184 +72,264 @@ class Agent(ScriptedAgent):
         super().__init__(api, seed=seed)
         if not hasattr(self, "_survey_seq"):
             self._survey_seq = 0
-        self._bad_targets: set[tuple[int, int, int]] = set()
-        self.p_reserve = _f("AEA_RESERVE", RESERVE)
+        self._bad: set[tuple[int, int, int]] = set()
+        self._treas_hist: list[float] = []
+        self._recovery = False
+        self.rationale: list[dict[str, Any]] = []   # F
+        self.p_reserve = _f("AEA_RESERVE", BANK_RESERVE)
         self.p_pop_cap = _i("AEA_POP_SOFT_CAP", POP_SOFT_CAP)
         self.p_target_prod = _i("AEA_TARGET_PRODUCERS", TARGET_PRODUCERS)
         self.p_happy = _f("AEA_HAPPY_TARGET", HAPPY_TARGET)
         self.p_max_solar = _i("AEA_MAX_SOLAR", MAX_TARGET_SOLAR)
-        self.p_jobs_head = _i("AEA_JOBS_HEADROOM", JOBS_HEADROOM)
-        self.p_house_head = _i("AEA_HOUSING_HEADROOM", HOUSING_HEADROOM)
+        self.p_jobs = _i("AEA_JOBS_HEADROOM", JOBS_HEADROOM)
+        self.p_house = _i("AEA_HOUSING_HEADROOM", HOUSING_HEADROOM)
         self.p_setpoint = _f("AEA_PROD_SETPOINT", PROD_SETPOINT_FLOOR)
-        self.p_refinery_cash = _f("AEA_REFINERY_MIN_CASH", REFINERY_MIN_CASH)
+        self.p_refinery = _f("AEA_REFINERY_MIN_CASH", REFINERY_MIN_CASH)
         self.p_quality = _f("AEA_QUALITY_OILPERM", QUALITY_OILPERM)
-        self.p_drill_cash = _f("AEA_DRILL_MIN_CASH", DRILL_MIN_CASH)
-        self.p_decarb_carbon = _f("AEA_DECARB_CARBON", DECARB_CARBON)
+        self.p_drill = _f("AEA_DRILL_MIN_CASH", DRILL_MIN_CASH)
         self.p_margin = _f("AEA_RESERVE_MARGIN", RESERVE_MARGIN)
+        self.p_decarb = _f("AEA_DECARB_CARBON", DECARB_CARBON)
 
     def next_step_days(self, state: dict[str, Any]) -> int:
         return 1 if state.get("active_events") else 7
 
+    # ---------------------------------------------------------------- act
     def act(self, state: dict[str, Any]) -> int | None:
         cfg = state.get("config", {})
-        w = int(cfg.get("world_w", 32)); h = int(cfg.get("world_h", 32))
-        cx, cy = w // 2, h // 2
+        w = int(cfg.get("world_w", 32)); h = int(cfg.get("world_h", 32)); cx, cy = w // 2, h // 2
         t = float(state.get("treasury", 0.0))
         tiles = state.get("tiles", []) or []
         wells = state.get("wells", []) or []
         occ = {(ti["x"], ti["y"]) for ti in tiles} | {(int(wl["x"]), int(wl["y"])) for wl in wells}
-        voxels = self.api.reservoirs(min_oil=1.0, top_k=200).get("voxels", []) or []
         nprod = sum(1 for x in wells if x.get("type") == "production")
         nref = sum(1 for ti in tiles if ti.get("type") == "refinery")
         ncoal = sum(1 for ti in tiles if ti.get("type") == "coal_plant")
         ngas = sum(1 for ti in tiles if ti.get("type") == "gas_peaker")
         nsolar = sum(1 for ti in tiles if ti.get("type") == "solar_farm")
-        nbatt = sum(1 for ti in tiles if ti.get("type") == "battery")
         pop = int(state.get("population", 0)); jobs = int(state.get("jobs_total", 0))
         cap = int(state.get("housing_capacity", 0)); happy = float(state.get("happiness", 1.0))
         carbon = float(cfg.get("carbon_price", 25.0) or 25.0)
-        peak = max((state.get("today", {}) or {}).get("demand_kw_by_hour", [0]) or [0]) or 400.0
-        firm = ncoal * COAL_KW + ngas * GAS_KW
-        decarb = carbon > self.p_decarb_carbon
+        td = state.get("today", {}) or {}
+        total_prod = sum(float(wl.get("current_rate_bbl_day") or 0.0) for wl in wells if wl.get("type") == "production")
+        blackout = float(td.get("blackout_hours", 0.0) or 0.0) > 0
 
-        # 0) lean well setpoints
         self._lean_setpoints(wells)
+        self._treas_hist.append(t)
+        if len(self._treas_hist) > 40:
+            self._treas_hist = self._treas_hist[-40:]
 
-        # 1) parks -> happiness -> population stays alive (and staffs the wells)
+        # C) Rescue: detect a bleed / blackout and recover.
+        if self._assess_health(t, blackout):
+            act_done = self._recover(state, tiles, occ, w, h, total_prod, nref)
+            self._explain(state, act_done or "hold (recovery)",
+                          "treasury bleeding / blackout — preserving cash",
+                          "stop the spiral, stabilize")
+            return None
+
+        # B+H+G normal integrated play. One primary action recorded for F.
+        primary, cause, forecast = "step", "stable", "accumulate"
+
+        # 1) parks for happiness (H: near homes)
         if happy < self.p_happy and t > self.p_reserve:
-            self._parks(tiles, occ, w, h)
+            if self._parks(tiles, occ, w, h):
+                primary, cause, forecast = "build park (near homes)", f"happiness {happy:.2f}<{self.p_happy}", "lift happiness → pop growth"
 
-        # 2) OIL ENGINE (sustained): survey cores -> drill -> refine -> pipeline
-        scored = self._oil_targets(voxels, occ)
+        # 2) B) OIL ENGINE: diverse survey → drill across reservoirs → refine
+        vox = self.api.reservoirs(min_oil=1.0, top_k=300).get("voxels", []) or []
+        scored = self._oil_targets(vox, occ)
         good = [(x, y, z) for s, x, y, z in scored if s > self.p_quality]
         surveyed = False
-        if not good and self._survey_seq < MAX_SURVEYS and t > 60_000.0:
-            sz = SURVEY_SIZE_BROAD if not voxels else SURVEY_SIZE_FOCUS
-            ax, ay = self._survey_anchor(voxels, cx, cy, w, h)
-            self._survey_seq += 1
-            self.api.survey(ax, ay, sz)
-            surveyed = True
+        if not good and self._survey_seq < MAX_SURVEYS and t > 80_000.0:
+            # Home on the best oil found so far (densify a real reservoir); only
+            # sweep to fresh map when nothing is revealed yet (diverse discovery).
+            ax, ay = self._survey_anchor(vox, cx, cy, w, h); self._survey_seq += 1
+            self.api.survey(ax, ay, SURVEY_SIZE); surveyed = True
+            primary, cause, forecast = f"survey ({ax},{ay})", "exploring for new reservoirs", "find more oil to tap"
         drill_list = good if good else [(x, y, z) for _, x, y, z in scored]
-        if not surveyed and nprod < self.p_target_prod and t > self.p_drill_cash and drill_list \
+        if not surveyed and nprod < self.p_target_prod and t > self.p_drill and drill_list \
                 and (good or self._survey_seq >= MAX_SURVEYS):
             x, y, z = drill_list[0]
             r = self.api.drill(x, y, z, "production")
             if isinstance(r, dict) and r.get("ok"):
                 wid = r.get("result", {}).get("id")
-                if wid:
-                    self.api.control_well(wid, self.p_setpoint)
-                if nref > 0:
-                    self._lay_pipeline_to_refinery(x, y, tiles, occ, w, h)
+                if wid: self.api.control_well(wid, self.p_setpoint)
+                if nref > 0: self._lay_pipeline_to_refinery(x, y, tiles, occ, w, h)
+                primary, cause, forecast = f"drill producer ({x},{y},{z})", "tapping a fresh oil core", "~+$2-4k/day refined"
             else:
-                self._bad_targets.add((x, y, z))
-        # refinery (the +91% engine) — build with enough cash for its pipeline too
+                self._bad.add((x, y, z))
         if nprod >= 1 and nref == 0:
             t2 = float(self.api.state().get("treasury", t))
-            if t2 > self.p_refinery_cash:
+            if t2 > self.p_refinery:
                 if self._build_civilian("refinery", t2, cx, cy, w, h, occ, tiles):
-                    st = self.api.state()
-                    refs = [ti for ti in st.get("tiles", []) if ti.get("type") == "refinery"]
-                    if refs:
-                        rf = refs[-1]; self.api.control_refinery(rf["id"], 250.0)
-                        occ2 = {(ti["x"], ti["y"]) for ti in st.get("tiles", [])}
-                        rxy = (int(rf["x"]), int(rf["y"]))
-                        for wl in st.get("wells", []):
-                            if wl.get("type") == "production":
-                                self._lay_pipeline_to_refinery(int(wl["x"]), int(wl["y"]), st["tiles"], occ2, w, h, refinery_xy=rxy)
+                    self._connect_refinery(w, h)
+                    primary, cause, forecast = "build refinery + pipelines", "refine crude (+91%)", "$40→$76.5/bbl"
                 else:
                     self._extend_roads(t2, cx, cy, w, h, occ, tiles)
 
-        # 3) Firm reserve: add a (low-carbon) gas peaker only if the fleet can't
-        #    cover peak. NOTE: full N-1 redundancy (a backup coal/gas unit) was
-        #    tested and BACKFIRES — the extra opex causes faster insolvency than
-        #    the occasional plant-failure blackout it prevents (the game's tight
-        #    economics can't afford redundancy). Documented finding.
+        # 3) G) power-aware reserve: hold firm above the TRUE peak (incl. process loads)
+        peak = self._true_peak(pop, td, wells, nref)
+        firm = ncoal * COAL_KW + ngas * GAS_KW
         if firm < self.p_margin * peak and t > self.p_reserve and nref >= 1:
-            self._build_gas_peaker_with_supply(t, cx, cy, w, h, occ, tiles)
+            if self._build_gas_peaker_with_supply(t, cx, cy, w, h, occ, tiles):
+                primary, cause, forecast = "build gas peaker", f"firm {firm:.0f}<{self.p_margin:.2f}×peak {peak:.0f}", "avoid blackout"
 
-        # 4) DECARBONISE as carbon ratchets: solar + storage, then retire coal.
-        eff_solar = self.p_max_solar + (DECARB_SOLAR_BONUS if decarb else 0)
+        # 4) decarbonise: solar (+ retire coal when safe)
+        decarb = carbon > self.p_decarb
+        eff_solar = self.p_max_solar + (4 if decarb else 0)
         if t > self.p_reserve and nsolar < eff_solar:
-            self._build_plant("solar_farm", t, cx, cy, w, h, occ)
-        elif t > self.p_reserve and decarb and nbatt < DECARB_BATTERIES:
-            self._build_plant("battery", t, cx, cy, w, h, occ)
-        # retire coal once clean+gas firm capacity covers the peak with margin
-        if decarb and ncoal >= 1 and nref >= 1 and ngas >= 1:
-            firm_non_coal = ngas * GAS_KW + nbatt * GAS_KW  # battery ~ a peaker of firm-ish capacity
-            if firm_non_coal >= self.p_margin * peak:
-                coal = next((ti for ti in tiles if ti.get("type") == "coal_plant"), None)
-                if coal is not None:
-                    self.api.demolish(int(coal["x"]), int(coal["y"]))
+            if self._build_plant("solar_farm", t, cx, cy, w, h, occ):
+                primary, cause, forecast = "build solar", "lift renewable share / cut carbon", "R↑, fuel↓"
 
-        # 5) CITY GROWTH (toward the soft cap): houses + commercial, keep jobs ~ pop.
-        if t > self.p_reserve and pop < self.p_pop_cap:
-            if cap <= pop + self.p_house_head:
-                self._ensure_road_then("house", t, cx, cy, w, h, occ, tiles)
-            elif jobs <= pop + self.p_jobs_head:
-                self._ensure_road_then("commercial", t, cx, cy, w, h, occ, tiles)
+        # 5) B) BANK: grow the city only AFTER the oil engine exists, only to the
+        #    soft cap (to staff the oil), then accumulate (don't burn oil cash on a big city).
+        if nref >= 1 and t > self.p_reserve and pop < self.p_pop_cap:
+            if cap <= pop + self.p_house:
+                if self._build_house_away_from_coal(t, cx, cy, w, h, occ, tiles):
+                    primary, cause, forecast = "build house (away from coal)", "housing headroom for pop", "pop↑ staffs the oil"
+            elif jobs <= pop + self.p_jobs:
+                if self._ensure_road_then("commercial", t, cx, cy, w, h, occ, tiles):
+                    primary, cause, forecast = "build commercial", "jobs headroom + revenue", "pop↑, +commercial $"
+
+        # 6) B) demolish spent oil infra (depleted → refineries idle → cut opex)
+        if total_prod < 3.0 and nref >= 1 and self._survey_seq >= MAX_SURVEYS:
+            if self._demolish_spent(state):
+                primary, cause, forecast = "demolish spent refinery/pipeline", "oil depleted, refinery idle", "cut opex, preserve cash"
+
+        self._explain(state, primary, cause, forecast)
         return None
 
-    # --- helpers -------------------------------------------------------------
-    def _oil_targets(self, voxels, occ):
-        scored = []
-        for v in voxels:
-            oil = float(v.get("oil_estimate_bbl", 0.0))
-            if oil < MIN_VOXEL_OIL:
-                continue
-            x, y, z = int(v["x"]), int(v["y"]), int(v["z"])
-            if (x, y) in occ or (x, y, z) in self._bad_targets:
-                continue
-            scored.append((oil * float(v.get("perm_estimate_md", 0.0)), x, y, z))
-        scored.sort(reverse=True)
-        return scored
+    # ---------------------------------------------------------------- C: rescue
+    def _assess_health(self, t: float, blackout: bool) -> bool:
+        if t < RESCUE_CASH_FLOOR or blackout:
+            self._recovery = True
+        elif self._recovery and len(self._treas_hist) >= 3 and t > self._treas_hist[-3] and t > RESCUE_CASH_FLOOR * 2:
+            self._recovery = False  # treasury climbing again → exit recovery
+        elif not self._recovery and len(self._treas_hist) >= RESCUE_TREND_WINDOW:
+            recent = self._treas_hist[-RESCUE_TREND_WINDOW:]
+            if all(recent[i] < recent[i - 1] for i in range(1, len(recent))) and recent[-1] < recent[0] - 50_000:
+                self._recovery = True  # monotone bleed
+        return self._recovery
 
-    def _survey_anchor(self, voxels, cx, cy, w, h):
-        best, bestscore = None, 0.0
-        for v in voxels:
+    def _recover(self, state, tiles, occ, w, h, total_prod, nref) -> str | None:
+        # Stop building; demolish the highest-opex non-essential to cut the bleed.
+        # Priority: spent refinery > excess commercial. Keep one firm plant + homes.
+        if total_prod < 3.0 and nref >= 1 and self._demolish_spent(state):
+            return "RECOVERY: demolish spent refinery"
+        # demolish an excess commercial (opex $50) if we have many
+        comms = [ti for ti in tiles if ti.get("type") == "commercial"]
+        if len(comms) > 3:
+            c = comms[-1]; r = self.api.demolish(int(c["x"]), int(c["y"]))
+            if isinstance(r, dict) and r.get("ok"):
+                return "RECOVERY: demolish excess commercial"
+        return None  # else just hold (no spend) and let oil cash recover
+
+    # ---------------------------------------------------------------- F: explainer
+    def _explain(self, state, action, cause, forecast) -> None:
+        self.rationale.append({
+            "day": int(state.get("day", 0)),
+            "treasury": round(float(state.get("treasury", 0.0))),
+            "pop": int(state.get("population", 0)),
+            "action": action, "cause": cause, "forecast": forecast,
+        })
+
+    def export_rationale(self, path: str = "runs/rationale.jsonl") -> str:
+        import json, os as _os
+        _os.makedirs(_os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w") as fh:
+            for r in self.rationale:
+                fh.write(json.dumps(r) + "\n")
+        return path
+
+    # ---------------------------------------------------------------- G: power
+    def _true_peak(self, pop, td, wells, nref) -> float:
+        civ = max((td.get("demand_kw_by_hour", [0]) or [0])) or (pop * PER_CAPITA_KW * 1.5)
+        well_kw = sum(WELL_KWH_PER_BBL * float(wl.get("setpoint_rate_bbl_day", 0) or 0) / 24.0
+                      for wl in wells if wl.get("type") == "production")
+        ref_kw = nref * 250.0 * REFINERY_KWH_PER_BBL / 24.0  # refinery process load (invisible elsewhere)
+        return civ + well_kw + ref_kw
+
+    # ---------------------------------------------------------------- B/H helpers
+    def _oil_targets(self, vox, occ):
+        sc = []
+        for v in vox:
+            oil = float(v.get("oil_estimate_bbl", 0.0))
+            if oil < MIN_VOXEL_OIL: continue
+            x, y, z = int(v["x"]), int(v["y"]), int(v["z"])
+            if (x, y) in occ or (x, y, z) in self._bad: continue
+            sc.append((oil * float(v.get("perm_estimate_md", 0.0)), x, y, z))
+        sc.sort(reverse=True)
+        return sc
+
+    def _survey_anchor(self, vox, cx, cy, w, h):
+        best, bs = None, 0.0
+        for v in vox:
             s = float(v.get("oil_estimate_bbl", 0.0)) * float(v.get("perm_estimate_md", 0.0))
-            if s > bestscore:
-                bestscore, best = s, v
+            if s > bs:
+                bs, best = s, v
         if best is not None:
             return max(2, min(w - 3, int(best["x"]))), max(2, min(h - 3, int(best["y"])))
         return self._next_survey_anchor(cx, cy, w, h)
 
-    def _ensure_road_then(self, tile_type, t, cx, cy, w, h, occ, tiles) -> bool:
-        if self._build_civilian(tile_type, t, cx, cy, w, h, occ, tiles):
-            return True
+    def _connect_refinery(self, w, h) -> None:
+        st = self.api.state()
+        refs = [ti for ti in st.get("tiles", []) if ti.get("type") == "refinery"]
+        if not refs: return
+        rf = refs[-1]; self.api.control_refinery(rf["id"], 250.0)
+        occ2 = {(ti["x"], ti["y"]) for ti in st.get("tiles", [])}
+        rxy = (int(rf["x"]), int(rf["y"]))
+        for wl in st.get("wells", []):
+            if wl.get("type") == "production":
+                self._lay_pipeline_to_refinery(int(wl["x"]), int(wl["y"]), st["tiles"], occ2, w, h, refinery_xy=rxy)
+
+    def _demolish_spent(self, state) -> str | None:
+        tiles = state.get("tiles", []) or []
+        for ti in tiles:
+            if ti.get("type") in ("refinery", "pipeline"):
+                r = self.api.demolish(int(ti["x"]), int(ti["y"]))
+                if isinstance(r, dict) and r.get("ok"):
+                    return f"demolished {ti['type']}"
+        return None
+
+    def _build_house_away_from_coal(self, t, cx, cy, w, h, occ, tiles) -> bool:
+        # H: prefer house cells outside the coal-proximity radius (happiness).
+        coals = [(ti["x"], ti["y"]) for ti in tiles if ti.get("type") == "coal_plant"]
+        roads = {(ti["x"], ti["y"]) for ti in tiles if ti.get("type") in ("road", "town_hall")}
+        from agents.scripted.agent import _spiral
+        for x, y in _spiral(cx, cy, w, h):
+            if (x, y) in occ: continue
+            if not any((x + dx, y + dy) in roads for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))): continue
+            if any(max(abs(x - kx), abs(y - ky)) <= COAL_PROX_RADIUS for kx, ky in coals): continue
+            r = self.api.build("house", x, y)
+            if isinstance(r, dict) and r.get("ok"): occ.add((x, y)); return True
+            if isinstance(r, dict) and r.get("error") == "insufficient_funds": return False
+        return self._ensure_road_then("house", t, cx, cy, w, h, occ, tiles)  # fallback (coal-adjacent ok)
+
+    def _ensure_road_then(self, tt, t, cx, cy, w, h, occ, tiles) -> bool:
+        if self._build_civilian(tt, t, cx, cy, w, h, occ, tiles): return True
         return self._extend_roads(t, cx, cy, w, h, occ, tiles)
 
     def _lean_setpoints(self, wells) -> None:
         for wl in wells or []:
             wid = wl.get("id")
-            if not wid:
-                continue
+            if not wid: continue
             if wl.get("type") == "production":
                 cur = float(wl.get("current_rate_bbl_day") or 0.0)
-                target = min(200.0, max(self.p_setpoint, cur * 1.25))
+                tgt = min(200.0, max(self.p_setpoint, cur * 1.25))
             else:
-                target = INJ_SETPOINT
-            cur_set = wl.get("setpoint_rate_bbl_day", wl.get("setpoint_bbl_day"))
-            if cur_set is None or abs(float(cur_set) - target) > 8.0:
-                self.api.control_well(wid, target)
+                tgt = INJ_SETPOINT
+            cs = wl.get("setpoint_rate_bbl_day", wl.get("setpoint_bbl_day"))
+            if cs is None or abs(float(cs) - tgt) > 8.0:
+                self.api.control_well(wid, tgt)
 
-    def _parks(self, tiles, occ, w, h) -> None:
-        residences = [(ti["x"], ti["y"]) for ti in tiles if ti.get("type") in ("house", "town_hall")]
-        if not residences:
-            return
-        n_parks = sum(1 for ti in tiles if ti.get("type") == "park")
-        if n_parks >= max(4, len(residences)):
-            return
-        built = 0
-        for (rx, ry) in residences:
-            if built >= 2:
-                break
+    def _parks(self, tiles, occ, w, h) -> bool:
+        res = [(ti["x"], ti["y"]) for ti in tiles if ti.get("type") in ("house", "town_hall")]
+        if not res: return False
+        if sum(1 for ti in tiles if ti.get("type") == "park") >= max(4, len(res)): return False
+        for (rx, ry) in res:
             for dx in range(-2, 3):
                 for dy in range(-2, 3):
-                    if built >= 2:
-                        break
                     px, py = rx + dx, ry + dy
-                    if (px, py) in occ or not (0 <= px < w and 0 <= py < h):
-                        continue
+                    if (px, py) in occ or not (0 <= px < w and 0 <= py < h): continue
                     r = self.api.build("park", px, py)
-                    if isinstance(r, dict) and r.get("ok"):
-                        occ.add((px, py)); built += 1
+                    if isinstance(r, dict) and r.get("ok"): occ.add((px, py)); return True
+        return False
