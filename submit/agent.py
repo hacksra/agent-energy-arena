@@ -35,6 +35,7 @@ PER_RESERVOIR_CAP = 3      # best-3 producers per reservoir → spread across al
 SURVEY_MIN_CASH = 160_000.0   # ES-optimized
 # discovery anchors covering the whole 32x32 map incl. EDGES (size-8 ±4 → reaches x/y=29)
 DISC_ANCHORS = [(5, 5), (16, 5), (27, 5), (5, 16), (16, 16), (27, 16), (5, 27), (16, 27), (27, 27)]
+DISC_SMALL_SIZE = 4        # after the first 2 rich size-8 sweeps, continue cheaply ($15k)
 MIN_VOXEL_OIL = 3_000.0
 INJ_SETPOINT = 50.0
 COAL_KW, GAS_KW, SOLAR_KW = 1500.0, 500.0, 150.0
@@ -162,8 +163,17 @@ class Agent(ScriptedAgent):
         # B+H+G normal integrated play. One primary action recorded for F.
         primary, cause, forecast = "step", "stable", "accumulate"
 
+        # NO-OIL FALLBACK (cross-seed): the discovery swept EVERY anchor and found NO
+        # reservoir (oil locations vary by seed) → pivot to a solvent tax+renewable city
+        # + retire coal. CLEAN trigger: disc reaches the end ONLY when nothing was revealed
+        # (else the engine homes/drills and disc stops early); seed-42 has producers so
+        # nprod>0 → no_oil is False regardless. eff_reserve only drops in the fallback, so
+        # seed-42 build timing (and R) is unchanged.
+        no_oil = nprod == 0 and self._disc >= len(DISC_ANCHORS)
+        eff_reserve = 35_000.0 if no_oil else self.p_reserve
+
         # 1) parks for happiness (H: near homes)
-        if happy < self.p_happy and t > self.p_reserve:
+        if happy < self.p_happy and t > eff_reserve:
             if self._parks(tiles, occ, w, h):
                 primary, cause, forecast = "build park (near homes)", f"happiness {happy:.2f}<{self.p_happy}", "lift happiness → pop growth"
 
@@ -191,7 +201,7 @@ class Agent(ScriptedAgent):
         # the score (70→57) by starving the delicate oil-engine cash sequencing — so we
         # accept the rare blackouts. (Finding: blackout-proofing costs more than it saves.)
         need_gas = (firm < self.p_margin * peak or ngas < 2) and ngas < self.p_max_gas
-        if need_gas and t > self.p_reserve and nref >= 1:
+        if need_gas and t > eff_reserve and (nref >= 1 or no_oil):
             if self._build_gas_peaker_with_supply(t, cx, cy, w, h, occ, tiles):
                 primary, cause, forecast = "build gas peaker", "firm backup (N-1 vs plant failure)", "avoid blackout"
 
@@ -221,13 +231,13 @@ class Agent(ScriptedAgent):
         if nref >= 1 and t > self.p_reserve and nbatt < eff_batt and eff_batt > MAX_BATTERY:
             if self._build_plant("battery", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build battery", "clean firm storage (anticipate stress / cut fossil)", "prevent blackout + displace fuel, R-neutral"
-        elif t > self.p_reserve and nsolar < eff_solar:
+        elif t > eff_reserve and nsolar < eff_solar:
             if self._build_plant("solar_farm", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build solar", "lift renewable share / cut carbon", "R↑, fuel↓"
-        elif t > self.p_reserve and nwind < eff_wind:
+        elif t > eff_reserve and nwind < eff_wind:
             if self._build_plant("wind_turbine", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build wind turbine", "diversify renewables (covers low-sun hours)", "R↑"
-        elif t > self.p_reserve and nbatt < eff_batt:
+        elif t > eff_reserve and nbatt < eff_batt:
             if self._build_plant("battery", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build battery", "firm the renewables", "store surplus → cover evening peak"
 
@@ -235,7 +245,7 @@ class Agent(ScriptedAgent):
         #     plant (0.9 t/MWh + 25% min-run) is ruinous — RETIRE it once gas alone can
         #     cover peak (gas is 0.4 t/MWh, less than half coal's carbon). This is what
         #     stops the net-zero-mandate late-game bleed; on-theme "coding to net-zero".
-        if ncoal >= 1 and carbon > 90.0 and ngas >= 1:
+        if ncoal >= 1 and ngas >= 1 and (carbon > 90.0 or no_oil):
             peak_now = self._true_peak(pop, td, wells, nref)
             if ngas * GAS_KW >= peak_now:
                 coal = next((ti for ti in tiles if ti.get("type") == "coal_plant"), None)
@@ -246,7 +256,7 @@ class Agent(ScriptedAgent):
 
         # 5) B) BANK: grow the city only AFTER the oil engine exists, only to the
         #    soft cap (to staff the oil), then accumulate (don't burn oil cash on a big city).
-        if nref >= 1 and t > self.p_reserve and pop < self.p_pop_cap:
+        if (nref >= 1 or no_oil) and t > eff_reserve and pop < self.p_pop_cap:
             if cap <= pop + self.p_house:
                 if self._build_house_away_from_coal(t, cx, cy, w, h, occ, tiles):
                     primary, cause, forecast = "build house (away from coal)", "housing headroom for pop", "pop↑ staffs the oil"
@@ -291,7 +301,7 @@ class Agent(ScriptedAgent):
             self._recovery = True
         elif self._recovery and len(self._treas_hist) >= 3 and t > self._treas_hist[-3] and t > RESCUE_CASH_FLOOR * 2:
             self._recovery = False  # treasury climbing again → exit recovery
-        elif not self._recovery and len(self._treas_hist) >= RESCUE_TREND_WINDOW:
+        elif not self._recovery and self._tapped and len(self._treas_hist) >= RESCUE_TREND_WINDOW:
             recent = self._treas_hist[-RESCUE_TREND_WINDOW:]
             if all(recent[i] < recent[i - 1] for i in range(1, len(recent))) and recent[-1] < recent[0] - 50_000:
                 self._recovery = True  # monotone bleed
@@ -394,8 +404,11 @@ class Agent(ScriptedAgent):
             cash_floor = 40_000.0 if not self._tapped else self.p_survey_cash
             if self._latest_treasury() > cash_floor:
                 ax, ay = DISC_ANCHORS[self._disc]
+                # rich size-8 for the first 2 anchors (covers seed-42's oil); cheap size-4
+                # for the rest so the WHOLE map is swept within budget on other seeds.
+                size = SURVEY_SIZE if self._disc < 2 else DISC_SMALL_SIZE
                 self._disc += 1
-                self.api.survey(ax, ay, SURVEY_SIZE)
+                self.api.survey(ax, ay, size)
                 return (f"discover-survey ({ax},{ay})", f"sweep for reservoirs ({len(byres)} found, {len(self._tapped)} tapped)", "find all the oil")
         return None
 
