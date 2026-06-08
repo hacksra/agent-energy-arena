@@ -128,6 +128,24 @@ def test_v4_agent_loads_combo_metadata() -> None:
     assert agent.dummy_env.action_names == V2_COMBO_ACTION_NAMES
 
 
+def test_v4_agent_act_returns_attach_skip_cadence() -> None:
+    api = MacroEnv(step_days=7, game_days=28).api
+    agent = RlMacroAgent(api, model_path="missing-model.zip")
+    agent.model = _FixedActionModel(4)
+
+    requested = agent.act(api.state())
+
+    assert requested == 7
+
+
+class _FixedActionModel:
+    def __init__(self, action: int) -> None:
+        self.action = action
+
+    def predict(self, obs: object, deterministic: bool = True) -> tuple[list[int], None]:
+        return [self.action], None
+
+
 class _scratch_dir:
     def __init__(self) -> None:
         self.path = Path(".scratch") / f"rl-macro-v4-test-{uuid.uuid4().hex}"

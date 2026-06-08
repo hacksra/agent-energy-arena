@@ -170,6 +170,16 @@ def test_rl_macro_agent_defaults_missing_metadata_to_single() -> None:
     assert agent.dummy_env.action_names == ACTION_NAMES
 
 
+def test_rl_macro_agent_act_returns_attach_skip_cadence() -> None:
+    api = MacroEnv(step_days=7, game_days=28, action_mode="combo").api
+    agent = RlMacroAgent(api, model_path="missing-model.zip")
+    agent.model = _FixedActionModel(4)
+
+    requested = agent.act(api.state())
+
+    assert requested == 7
+
+
 def test_training_metrics_callback_writes_rollout_metrics() -> None:
     with _scratch_dir() as scratch:
         metrics_path = scratch / "metrics.jsonl"
@@ -237,6 +247,14 @@ class _FakeLogger:
 class _FakeModel:
     logger = _FakeLogger()
     ep_info_buffer = [{"r": 10.0, "l": 3}, {"r": 20.0, "l": 5}]
+
+
+class _FixedActionModel:
+    def __init__(self, action: int) -> None:
+        self.action = action
+
+    def predict(self, obs: object, deterministic: bool = True) -> tuple[list[int], None]:
+        return [self.action], None
 
 
 class _ScalarLike:

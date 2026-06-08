@@ -26,6 +26,9 @@ class RlMacroAgent(BaseAgent):
         if model_path is None:
             # Default path
             model_path = os.path.join(os.path.dirname(__file__), "model.zip")
+            best_model_path = os.path.join(os.path.dirname(__file__), "best_model.zip")
+            if not os.path.exists(model_path) and os.path.exists(best_model_path):
+                model_path = best_model_path
 
         self.model_metadata = _load_model_metadata(model_path)
         self.action_mode = str(self.model_metadata.get("action_mode", "single"))
@@ -82,7 +85,7 @@ class RlMacroAgent(BaseAgent):
         self.dummy_env._execute_macro(action_int)
         self.override_days = self.dummy_env._run_guardrails()
 
-        return None
+        return self.next_step_days(state)
 
     def next_step_days(self, state: dict[str, Any]) -> int:
         # If safety layer clamped the days, respect it, otherwise 7 days

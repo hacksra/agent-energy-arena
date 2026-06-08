@@ -28,6 +28,9 @@ class RlMacroAgent(BaseAgent):
             # Default path
             model_path = os.path.join(os.path.dirname(__file__), "model_combo.zip")
             metadata_default_action_mode = "combo"
+            best_model_path = os.path.join(os.path.dirname(__file__), "best_model.zip")
+            if not os.path.exists(model_path) and os.path.exists(best_model_path):
+                model_path = best_model_path
 
         self.model_metadata = _load_model_metadata(
             model_path,
@@ -104,7 +107,7 @@ class RlMacroAgent(BaseAgent):
         if crisis:
             self.override_days = 1
 
-        return None
+        return self.next_step_days(state)
 
     def next_step_days(self, state: dict[str, Any]) -> int:
         # If safety layer clamped the days, respect it, otherwise 7 days
