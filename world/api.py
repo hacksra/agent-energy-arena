@@ -517,6 +517,55 @@ def create_app(
             return {"run_id": None, "dir": None}
         return {"run_id": recorder.run_id, "dir": str(recorder.dir)}
 
+    # --- additive, READ-ONLY endpoints for the explainer + remote run loading ---
+    @app.get("/agent/rationale")
+    def get_agent_rationale() -> dict[str, Any]:
+        """The attached agent's per-decision rationale (action · cause · forecast) — the
+        in-UI 'why' explainer. Empty if no agent is attached or it exposes no rationale."""
+        ag = getattr(app.state, "attached_agent", None)
+        rat = list(getattr(ag, "rationale", []) or []) if ag is not None else []
+        return {"rationale": rat[-300:]}
+
+    @app.get("/runs")
+    def get_runs() -> dict[str, Any]:
+        """List recorded runs under the runs root so the UI can load a run that lives on
+        THIS (remote) server — no need to copy the run folder to the local machine."""
+        root = Path(app.state._runs_root)
+        runs: list[dict[str, Any]] = []
+        if root.exists():
+            dirs = [d for d in root.iterdir() if d.is_dir() and (d / "states.jsonl").exists()]
+            for d in sorted(dirs, key=lambda p: p.stat().st_mtime, reverse=True)[:300]:
+                meta: dict[str, Any] = {}
+                mp = d / "metadata.json"
+                if mp.exists():
+                    try:
+                        meta = json.loads(mp.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        meta = {}
+                runs.append({"run_id": d.name, "metadata": meta})
+        return {"runs": runs}
+
+    @app.get("/runs/{run_id}/{name}")
+    def get_run_file(run_id: str, name: str) -> FileResponse:
+        """Serve a recorded run's file so the UI can replay a server-side run."""
+        allowed = {
+            "states.jsonl",
+            "actions.jsonl",
+            "metadata.json",
+            "final_state.json",
+            "rationale.jsonl",
+        }
+        if name not in allowed:
+            raise HTTPException(status_code=400, detail="unsupported file")
+        root = Path(app.state._runs_root).resolve()
+        d = (root / run_id).resolve()
+        if root not in d.parents or not d.is_dir():
+            raise HTTPException(status_code=404, detail="run not found")
+        f = d / name
+        if not f.exists():
+            raise HTTPException(status_code=404, detail="file not found")
+        return FileResponse(str(f))
+
     @app.get("/events")
     def get_events() -> dict[str, Any]:
         s = app.state.world.state
