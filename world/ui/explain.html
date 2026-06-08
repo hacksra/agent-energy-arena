@@ -142,17 +142,20 @@ function labelAction(a){
 $('#run-load').onclick = async () => {
   const rid = $('#run-select').value; if(!rid) return;
   $('#run-body').innerHTML = '<div class="empty">loading…</div>';
-  const [states, actions, rationale] = await Promise.all([
-    fetchJsonl(rid,'states.jsonl'), fetchJsonl(rid,'actions.jsonl'), fetchJsonl(rid,'rationale.jsonl')
-  ]);
-  // KPIs from the final state
-  const last = states[states.length-1]; const meta = $('#run-meta');
-  if(last){ const st=last.state||last; const su=last.summary||{};
-    $('#run-kpis').innerHTML = [
-      ['days', last.day], ['treasury', fmt$(st.treasury)], ['population', st.population],
-      ['happiness', (st.happiness!=null?st.happiness.toFixed(2):'—')], ['renewable', su.renewable_share!=null?(su.renewable_share*100).toFixed(0)+'%':'—']
-    ].map(([k,v])=>`<span class="kpi">${k}: <b>${v}</b></span>`).join(''); meta.hidden=false; }
-  // Prefer the recorded rationale (rich explainer). Else fall back to raw actions per day.
+  // KPIs from the lightweight /summary endpoint — never download the multi-MB states.jsonl
+  // client-side (that was the 'loading' hang). renewable_share here is the CUMULATIVE figure
+  // the score uses (not a single day's, which is often 0 under curtailment).
+  let summary = {};
+  try { summary = await (await fetch(`/runs/${rid}/summary`)).json(); } catch(e){}
+  $('#run-kpis').innerHTML = [
+    ['days', summary.day ?? '—'], ['treasury', fmt$(summary.treasury)],
+    ['population', summary.population ?? '—'],
+    ['happiness', summary.happiness!=null ? Number(summary.happiness).toFixed(2) : '—'],
+    ['renewable', summary.renewable_share!=null ? (summary.renewable_share*100).toFixed(0)+'%' : '—']
+  ].map(([k,v])=>`<span class="kpi">${k}: <b>${v}</b></span>`).join(''); $('#run-meta').hidden=false;
+  // Explainer log: prefer rationale.jsonl (rich, small). Only fetch actions.jsonl if absent.
+  const rationale = await fetchJsonl(rid,'rationale.jsonl');
+  const actions = rationale.length ? [] : await fetchJsonl(rid,'actions.jsonl');
   let html;
   if(rationale.length){
     html = `<p class="hint">${rationale.length} explained decisions (action · cause · forecast).</p>`+

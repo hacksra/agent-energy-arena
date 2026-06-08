@@ -545,6 +545,38 @@ def create_app(
                 runs.append({"run_id": d.name, "metadata": meta})
         return {"runs": runs}
 
+    @app.get("/runs/{run_id}/summary")
+    def get_run_summary(run_id: str) -> dict[str, Any]:
+        """Lightweight final-state KPIs for a recorded run — so the Explainer never has to
+        download+parse the multi-MB states.jsonl client-side (that caused the 'loading' hang),
+        and renewable_share is the CUMULATIVE figure the score uses (not a single day's, which
+        is often 0 under curtailment). Defined before the {name} route so it wins routing."""
+        root = Path(app.state._runs_root).resolve()
+        d = (root / run_id).resolve()
+        if root not in d.parents or not d.is_dir():
+            raise HTTPException(status_code=404, detail="run not found")
+        sp = d / "states.jsonl"
+        if not sp.exists():
+            raise HTTPException(status_code=404, detail="run not found")
+        last = ""
+        with sp.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    last = line
+        if not last:
+            return {}
+        entry = json.loads(last)
+        st = entry.get("state", entry)
+        cum_r = float(st.get("cumulative_renewable_served_kwh", 0.0) or 0.0)
+        cum_t = float(st.get("cumulative_total_served_kwh", 0.0) or 0.0)
+        return {
+            "day": entry.get("day"),
+            "treasury": st.get("treasury"),
+            "population": st.get("population"),
+            "happiness": st.get("happiness"),
+            "renewable_share": (cum_r / cum_t) if cum_t > 0 else 0.0,
+        }
+
     @app.get("/runs/{run_id}/{name}")
     def get_run_file(run_id: str, name: str) -> FileResponse:
         """Serve a recorded run's file so the UI can replay a server-side run."""
