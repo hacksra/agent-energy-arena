@@ -46,7 +46,7 @@ and a deterministic **macro executor** + `tactics.py` helpers.
 
 > **The brain picks a *macro*. Deterministic "hands" place the tiles.**
 
-```
+```text
   observe  ─►  BRAIN  ─►  macro name  ─►  MacroExecutor  ─►  build/drill/...
  /state +              (LLM | PPO |     (deterministic         on the world
  /forecast              XGBoost)         placement)
@@ -87,6 +87,21 @@ A **Gymnasium environment** (`env.py`) wraps the `World`:
 
 ---
 
+## How a turn works (the trained agent)
+
+`agent.py`, on every `/step`:
+
+1. **Observe** — read `/state`, build the numeric vector (`env._make_obs`).
+2. **Normalize** — apply the saved `VecNormalize` statistics (match training scale).
+3. **Decide** — the PPO policy predicts the best macro (deterministic argmax).
+4. **Act** — the `MacroExecutor` runs that macro: deterministic tile placement.
+5. **Guard** — if power-short / outage, force a coal plant (or clamp to a 1-day step); ensure ≥ 1 park.
+6. **Pace** — step **1 day** in a crisis, else **7 days**.
+
+> The network chooses only *strategy* (which macro). The hands handle *placement* (where).
+
+---
+
 ## Reward = the score itself
 
 ```python
@@ -98,6 +113,20 @@ if plan_did_nothing and not idle:
 
 - The policy is trained **directly on the 0–100 grading formula** — treasury, population, happiness, renewable share, solvency, longevity.
 - Dense (per-step Δ) → fast credit assignment vs. a single end-of-game number.
+
+---
+
+## How it learns (PPO training loop)
+
+```text
+ reset ─► [ observe ─► policy picks macro ─► execute ─► step ─► reward = Δscore ] ─► repeat
+                            ▲                                          │
+                            └──────────── PPO updates the policy ◄─────┘
+```
+
+- PPO plays thousands of games; over millions of steps it learns which macro raises the score in each situation.
+- **Fast rollouts** — `DirectWorldClient` runs the `World` in-process (no FastAPI / action log); parallel envs (`SubprocVecEnv`); `VecNormalize` on inputs.
+- An eval callback keeps the best policy → ships `best_model.zip` + `_vec_normalize.pkl` + `_meta.json`.
 
 ---
 
@@ -131,7 +160,7 @@ Two advancement axes: **what it can do** (action space) and **what it can see** 
 
 ## Two axes of advancement
 
-```
+```text
  OBSERVATION (what it can see)
    ▲
    │  forecast      v5 ───────────── v6   ← combo + 168h forecast + tuned PPO
@@ -150,14 +179,14 @@ Each row adds **foresight**; each column adds **expressiveness**. v6 is the top-
 
 ---
 
-## What each version added
+## What each version added — and the problem it solved
 
-- **v1** — proof of concept: PPO replaces the LLM brain. 5 single macros, base state only.
-- **v2** — **combo actions**: 12 two-step plans (e.g. `secure_power→grow_population`) — more done per turn.
-- **v3** — **preview observation**: next-24h supply/demand, blackout / night-deficit / reserve-margin shares. The policy can now *see* an imminent outage.
-- **v4** — **combo ⊕ preview**: v2's actions with v3's foresight.
-- **v5** — **168-hour forecast**: weather + demand aggregated over 0–24 h / 24–72 h / 72–168 h. Long-horizon planning; bigger net (256×128).
-- **v6** — **combo + compact forecast + `target_kl=0.03`**: best action space, trimmed forecast features, PPO trust-region for stable training.
+- **v1** — *Can RL even play?* 5 single macros, ~25-number state. Proof of concept.
+- **v2** — *One macro per turn is slow.* **Combo actions** (12 incl. two-step plans like `secure_power→grow_population`) → fix power *and* grow in the same turn.
+- **v3** — *It only reacts after the lights go out.* **Preview observation**: next-24h peak demand/supply, reserve margin, blackout / night-deficit shares + weather + event flags → it *sees* an outage coming. Net → 128×128.
+- **v4** — **combo ⊕ preview**: v2's expressiveness with v3's foresight.
+- **v5** — *24 h isn't enough lead time.* **168-hour forecast** (weather + demand over 0–24 / 24–72 / 72–168 h) → pre-build power before a low-renewable stretch. Net → 256×128.
+- **v6** — *More inputs make PPO noisier.* **Combo + compact forecast (73 dims)** + **`target_kl = 0.03`** (a trust-region cap on each update) → both axes, trained stably.
 
 ---
 
