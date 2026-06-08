@@ -313,3 +313,132 @@ class WindTurbineValidator(PlanValidator):
             return False, reason
 
         return True, None
+
+
+class HappinessOpexValidator(PlanValidator):
+    """Rejects the plan if the proposed actions would reduce both happiness and opex."""
+
+    def __init__(self, api: Any = None, enabled: bool = True):
+        self.api = api
+        self.enabled = enabled
+
+    def validate(
+        self,
+        state_view: dict[str, Any],
+        step_days: int,
+        proposed_calls: list[Any],
+    ) -> tuple[bool, str | None]:
+        if not self.enabled:
+            return True, None
+
+        # Calculate initial opex and happiness
+        initial_tiles = state_view.get("tiles") or []
+        initial_wells = state_view.get("wells") or []
+        initial_opex = sum(float(t.get("opex_per_day", 0.0)) for t in initial_tiles) + \
+                       sum(float(w.get("opex_per_day", 0.0)) for w in initial_wells)
+        initial_happiness = float(state_view.get("happiness", 1.0))
+
+        # Clone world and simulate proposed calls + 1 step day
+        clone = get_predictive_world(state_view, api=self.api)
+        apply_proposed_calls(clone, proposed_calls)
+        try:
+            clone.step(1)
+        except Exception:
+            # Let other validators handle simulation crashes
+            return True, None
+
+        new_opex = sum(t.opex_per_day for t in clone.state.tiles) + \
+                   sum(w.opex_per_day for w in clone.state.wells)
+        new_happiness = clone.state.happiness
+
+        if new_happiness < initial_happiness and new_opex < initial_opex:
+            reason = (
+                f"Rejected plan: the proposed actions reduce both happiness "
+                f"({new_happiness:.4f} < {initial_happiness:.4f}) and opex "
+                f"(${new_opex:,.1f} < ${initial_opex:,.1f}). "
+                f"Demolishing happiness-boosting infrastructure is restricted."
+            )
+            return False, reason
+
+        return True, None
+
+
+class ReverseCompoundingValidator(PlanValidator):
+    """Rejects plans that lead to reverse compounding (negative net total daily income).
+    To avoid blocking early-game development, we only reject if:
+    1. The game is past Day 15.
+    2. The proposed plan results in a negative net daily income (revenue - costs < 0).
+    3. The proposed plan makes the net daily income worse (decreased) compared to the current day.
+    """
+
+    def __init__(self, api: Any = None, enabled: bool = True):
+        self.api = api
+        self.enabled = enabled
+
+    def validate(
+        self,
+        state_view: dict[str, Any],
+        step_days: int,
+        proposed_calls: list[Any],
+    ) -> tuple[bool, str | None]:
+        if not self.enabled:
+            return True, None
+
+        day = int(state_view.get("day", 0))
+        # Skip early game bootstrap phase (first 15 days) to allow building starter infrastructure
+        if day <= 15:
+            return True, None
+
+        # Calculate initial net daily income (without actions)
+        clone_initial = get_predictive_world(state_view, api=self.api)
+        initial_treasury = clone_initial.state.treasury
+        try:
+            clone_initial.step(1)
+        except Exception:
+            return True, None
+        initial_net_income = clone_initial.state.treasury - initial_treasury
+
+        # Calculate proposed net daily income (with actions)
+        clone_proposed = get_predictive_world(state_view, api=self.api)
+        apply_proposed_calls(clone_proposed, proposed_calls)
+        proposed_treasury = clone_proposed.state.treasury
+        try:
+            clone_proposed.step(1)
+        except Exception:
+            return True, None
+        proposed_net_income = clone_proposed.state.treasury - proposed_treasury
+
+        # Check if the proposed plan has any mutator tool calls
+        mutator_calls = []
+        for call in proposed_calls:
+            name = getattr(call, "name", None) or (
+                call.get("name") if isinstance(call, dict) else None
+            )
+            if name not in (None, "step"):
+                mutator_calls.append(call)
+
+        # If there are no mutator actions and we are in reverse compounding, reject and prompt to act
+        if not mutator_calls and initial_net_income < 0:
+            reason = (
+                f"Rejected plan: The city is currently in a state of reverse compounding "
+                f"(losing ${abs(initial_net_income):,.1f}/day), but you proposed no corrective actions. "
+                f"You MUST take action to stop the loss! Please consider:\n"
+                f"  - Demolish/shutdown costly offline/unprofitable tiles (e.g. coal_plant opex=$200/d, gas_peaker opex=$110/d, refinery opex=$400/d).\n"
+                f"  - Call set_well_rate with rate=0 for depleted or zero-rate wells (each well has opex=$100/d).\n"
+                f"  - Call set_refinery_rate with rate=0 to idle the refinery and stop consuming expensive crude.\n"
+                f"  - Build additional revenue-generating civilian tiles (houses, commercial) or drill new production wells."
+            )
+            return False, reason
+
+        # Reject if we are in negative cash flow territory AND it gets worse
+        if proposed_net_income < 0 and proposed_net_income < initial_net_income:
+            reason = (
+                f"Rejected plan: proposed actions lead to reverse compounding. "
+                f"Projected daily net income is negative (${proposed_net_income:,.1f}/day) "
+                f"and worse than current (${initial_net_income:,.1f}/day)."
+            )
+            return False, reason
+
+        return True, None
+
+

@@ -54,9 +54,8 @@ def test_auto_drill_wells_success() -> None:
     assert results["production"] is None
     assert results["injection"] is None
 
-    # Check that control_well was called for both
+    # Check that control_well was called for production
     api.control_well.assert_any_call(well_id="production-well-at-10-10", rate_bbl_day=200.0)
-    api.control_well.assert_any_call(well_id="injection-well-at-12-12", rate_bbl_day=50.0)
 
 
 def test_auto_drill_single_voxel_reservoir() -> None:
@@ -153,17 +152,14 @@ def test_auto_drill_all_reservoirs() -> None:
     agent = LangGraphAgent(api=api, llm=MagicMock())
     agent._auto_drill_all_reservoirs()
 
-    # Check that drill was called for Reservoir 1 production and Reservoir 1 injection,
-    # (since we only drill one reservoir's wells per call).
+    # Check that drill was called for Reservoir 1 production (injection is skipped initially)
     api.drill.assert_any_call(x=5, y=5, target_z=2, well_type="production")
-    api.drill.assert_any_call(x=7, y=7, target_z=2, well_type="injection")
 
-    # Verify the rates set on control_well
+    # Verify the rate set on control_well for production
     api.control_well.assert_any_call(well_id="production-well-at-5-5", rate_bbl_day=200.0)
-    api.control_well.assert_any_call(well_id="injection-well-at-7-7", rate_bbl_day=50.0)
 
-    # Total drill calls should be exactly 2.
-    assert api.drill.call_count == 2
+    # Total drill calls should be exactly 1.
+    assert api.drill.call_count == 1
 
 
 def test_optimize_well_rates_field_shutdown() -> None:

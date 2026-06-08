@@ -923,8 +923,8 @@ class WorldStateHeuristicExtender(SummaryExtender):
             [
                 "",
                 "MAP OCCUPANCY AND LAYOUT FOR CURRENT TURN (crucial to avoid occupied tiles):",
-                f"  Safe empty road-adjacent spots (build houses/commercial/industrial here): {road_adj_empty_str or 'none'}",
-                "  CRITICAL: You MUST ONLY build houses, commercial, or industrial tiles at the coordinates listed in",
+                f"  Safe empty road-adjacent spots (build houses/commercial/industrial/refinery here): {road_adj_empty_str or 'none'}",
+                "  CRITICAL: You MUST ONLY build houses, commercial, industrial, or refinery tiles at the coordinates listed in",
                 "  'Safe empty road-adjacent spots' above! Do NOT choose any other coordinates, otherwise the build will fail.",
             ]
         )
@@ -1011,6 +1011,22 @@ class AdaptiveStrategicExtender(SummaryExtender):
         jobs_goal = min(420, pop + 35)
         housing_headroom = capacity - pop
 
+        # Check if oil has upside
+        oil_has_upside = False
+        if treasury >= spend_floor + 80000.0:
+            n_production = counts.get("production", 0)
+            if n_production < 3:
+                oil_has_upside = True
+            elif n_production >= 2 and counts.get("refinery", 0) < 1:
+                oil_has_upside = treasury >= spend_floor + 180000.0
+            else:
+                try:
+                    res_res = self.agent.api.reservoirs(top_k=4096)
+                    top_voxels = res_res.get("voxels") or []
+                except Exception:
+                    top_voxels = []
+                oil_has_upside = bool(top_voxels and counts.get("injection", 0) < 1)
+
         if n_commercial < 6 or counts.get("house", 0) < 2 or counts.get("park", 0) < 2:
             priority = "bootstrap"
         elif balance_stress or power_margin < 1.12:
@@ -1025,6 +1041,8 @@ class AdaptiveStrategicExtender(SummaryExtender):
             priority = "add_jobs"
         elif renewable_share < 0.58 and counts.get("solar_farm", 0) < 10:
             priority = "raise_renewables"
+        elif oil_has_upside:
+            priority = "oil_upside"
         else:
             priority = "hold"
 
@@ -1051,6 +1069,7 @@ class AdaptiveStrategicExtender(SummaryExtender):
             "add_housing": "🏠 GROW POPULATION: Build 2-3 houses adjacent to existing roads.",
             "add_jobs": "💼 CREATE JOBS: Build commercial or industrial tiles near roads to match population growth.",
             "raise_renewables": "☀️ GREEN ENERGY: Build solar farms or wind turbines to increase renewable served share.",
+            "oil_upside": "🛢️ OIL EXPANSION: Perform a seismic survey (size=4, cost $15k) at coordinates like (10, 10) to find oil reservoirs, or build a refinery ($150k CAPEX) if you already have a production well.",
             "hold": "✅ BALANCED: Keep stepping and scaling houses/renewables gradually."
         }.get(priority, "Gradual expansion and optimization.")
 

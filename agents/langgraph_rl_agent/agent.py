@@ -56,9 +56,11 @@ from agents.langgraph_rl_agent.query_extenders import (
     WorldStateHeuristicExtender,
 )
 from agents.langgraph_rl_agent.response_validators import (
+    HappinessOpexValidator,
     ParkNeighborhoodValidator,
     PlanValidator,
     PowerBalanceValidator,
+    ReverseCompoundingValidator,
     TreasuryProjectionValidator,
     WindTurbineValidator,
     WorldModelValidator,
@@ -238,16 +240,16 @@ class LangGraphAgent(BaseAgent):
         # Configure plan validators
         if validators is None:
             in_pytest = "PYTEST_CURRENT_TEST" in os.environ
-            default_protection = "false" if in_pytest else "true"
-            protection_enabled = (
-                os.environ.get("POWER_BALANCE_PROTECTION", default_protection).lower() == "true"
-            )
+            # Validators are mandatory and always enabled outside of pytest
+            protection_enabled = not in_pytest
             validators = [
                 WorldModelValidator(api=self.api, enabled=protection_enabled),
                 PowerBalanceValidator(api=self.api, enabled=protection_enabled),
                 TreasuryProjectionValidator(api=self.api, enabled=protection_enabled),
                 ParkNeighborhoodValidator(enabled=protection_enabled),
                 WindTurbineValidator(enabled=protection_enabled),
+                HappinessOpexValidator(api=self.api, enabled=protection_enabled),
+                ReverseCompoundingValidator(api=self.api, enabled=protection_enabled),
             ]
         self.validators = validators
 
@@ -258,24 +260,29 @@ class LangGraphAgent(BaseAgent):
         self._cash_deltas: list[float] = []
         self._pop_deltas: list[float] = []
 
+        # Survey/Discovery/Homing state variables
+        self._survey_seq: int = 0
+        self._disc: int = 0
+        self._homed: set[int] = set()
+        self._last_survey_day: int = -999
+
         # Configure state summary query extenders
-        protection_enabled = os.environ.get("POWER_BALANCE_PROTECTION", "true").lower() == "true"
-        self.extenders = [
-            WorldStateHeuristicExtender(api=self.api),
-            TreasuryAdvisorExtender(),
-            AdaptiveStrategicExtender(agent=self),
-            PowerForecastExtender(api=self.api, enabled=protection_enabled),
-        ]
+        enable_extenders = os.environ.get("ENABLE_EXTENDERS", "false").lower() == "true"
+        if not enable_extenders:
+            self.extenders = []
+        else:
+            self.extenders = [
+                WorldStateHeuristicExtender(api=self.api),
+                TreasuryAdvisorExtender(),
+                AdaptiveStrategicExtender(agent=self),
+                PowerForecastExtender(api=self.api, enabled=True),
+            ]
 
         # RL context-mask policy: set RL_POLICY_TYPE=ppo or lstm_ppo to use a
         # trained SB3 model to select which sections of the LLM prompt to show.
         policy_type = os.environ.get("RL_POLICY_TYPE", "").lower()
-        in_pytest = "PYTEST_CURRENT_TEST" in os.environ
-        if not policy_type and not in_pytest:
-            if os.path.exists("models/lstm_ppo_policy.zip"):
-                policy_type = "lstm_ppo"
-            elif os.path.exists("models/ppo_policy.zip"):
-                policy_type = "ppo"
+        if policy_type == "heuristic":
+            policy_type = ""
 
         if policy_type == "ppo":
             from agents.langgraph_rl_agent.policies.sb3 import StableBaselinesMaskPolicy
@@ -297,6 +304,7 @@ class LangGraphAgent(BaseAgent):
 
     def _predict_and_set_mask(self, obs: dict[str, Any]) -> None:
         if not self.policy:
+            os.environ["LLM_CONTEXT_MASK"] = "1,1,1,1"
             return
         day = int(obs.get("day", 0))
         if day == 0:
@@ -837,7 +845,7 @@ class LangGraphAgent(BaseAgent):
                 rejections.append(f"Tool call `{format_call(call)}` -> REJECTED - {reason_budget}")
                 continue
 
-            # If we have a producer but no refinery, protect refinery budget ($170,000 total including reserve)
+            # Protect subsurface/refinery budget if we don't have an operational refinery yet
             wells_now = state_view.get("wells") or []
             producers = [w for w in wells_now if w.get("type") == "production"]
             refineries = [
@@ -845,10 +853,12 @@ class LangGraphAgent(BaseAgent):
                 for t in state_view.get("tiles", [])
                 if t.get("type") == "refinery" and t.get("operational")
             ]
-            if len(producers) >= 1 and not refineries:
-                refinery_target = 170000.0
-                if cost > 2000.0 and (remaining - cost) < refinery_target:
-                    reason_saving = f"building skipped: saving for refinery, cannot spend treasury below ${refinery_target:,.0f}"
+            if not refineries:
+                # If we don't even have a production well, we need to save $280k for the full subsurface package
+                refinery_target = 280000.0 if len(producers) == 0 else 170000.0
+                # Allow survey calls and setpoint controllers to bypass this floor
+                if cost > 0 and call.name not in ("survey", "set_well_rate", "set_refinery_rate") and (remaining - cost) < refinery_target:
+                    reason_saving = f"building skipped: saving for refinery/subsurface, cannot spend treasury below ${refinery_target:,.0f}"
                     rejections.append(
                         f"Tool call `{format_call(call)}` -> REJECTED - {reason_saving}"
                     )
@@ -1059,13 +1069,8 @@ class LangGraphAgent(BaseAgent):
         return {"survivors": []}
 
     def _is_well_orphan(self, well: dict, state: dict) -> bool:
-        wx, wy = int(well["x"]), int(well["y"])
-        for t in state.get("tiles") or []:
-            if t.get("type") == "pipeline":
-                tx, ty = int(t["x"]), int(t["y"])
-                if abs(tx - wx) + abs(ty - wy) == 1:
-                    return False
-        return True
+        orphan_ids = state.get("orphan_well_ids") or []
+        return well.get("id") in orphan_ids
 
     def _find_pipeline_path(
         self, state_view: dict, start: tuple[int, int], end: tuple[int, int]
@@ -1145,8 +1150,9 @@ class LangGraphAgent(BaseAgent):
                         f"  [Auto Pipeline] Connecting producer at ({pvx}, {pvy}) to refinery at ({best_refinery['x']}, {best_refinery['y']}) with {len(best_path)} pipelines: {best_path}"
                     )
                 treasury = float(state_now.get("treasury", 0.0))
-                required_funds = len(best_path) * 2000.0 + 10000.0
-                if treasury >= required_funds:
+                required_funds = len(best_path) * 2000.0
+                # Enforce a $20k treasury safety buffer to avoid entering reverse-compounding
+                if treasury >= required_funds + 20000.0:
                     for px, py in best_path:
                         b_res = self.api.build(tile_type="pipeline", x=px, y=py)
                         if not b_res.get("ok") and os.environ.get("VERBOSE"):
@@ -1156,7 +1162,7 @@ class LangGraphAgent(BaseAgent):
                 else:
                     if os.environ.get("VERBOSE"):
                         print(
-                            f"  [Auto Pipeline] Skipping connection: treasury ${treasury:,.0f} below required ${required_funds:,.0f}"
+                            f"  [Auto Pipeline] Skipping connection: treasury ${treasury:,.0f} below required ${required_funds + 20000.0:,.0f} (includes $20k safety buffer)"
                         )
             else:
                 if os.environ.get("VERBOSE"):
@@ -1214,9 +1220,108 @@ class LangGraphAgent(BaseAgent):
         candidates.sort(key=lambda x: x[1], reverse=True)
         return candidates[0][0]
 
+    def _auto_survey(self) -> None:
+        """Automatically sweeps the map for reservoirs and homes in on them (precise survey)
+        using the evolution-strategy optimized logic from Reza and Saeid."""
+        try:
+            state_now = self.api.state()
+            treasury = float(state_now.get("treasury", 0.0))
+            wells_now = state_now.get("wells") or []
+            producers_now = [w for w in wells_now if w.get("type") == "production"]
+            refineries_now = [t for t in state_now.get("tiles", []) if t.get("type") == "refinery"]
+
+            # Constants matching Reza's ES-tuned parameters
+            DISC_ANCHORS = [(5, 5), (16, 5), (27, 5), (5, 16), (16, 16), (27, 16), (5, 27), (16, 27), (27, 27)]
+            SURVEY_SIZE = 8
+            DISC_SMALL_SIZE = 4
+            HOME_SURVEY_SIZE = 4
+            SURVEY_MIN_CASH = 160000.0
+            TARGET_PRODUCERS = 10
+            PER_RESERVOIR_CAP = 3
+
+            if len(producers_now) >= TARGET_PRODUCERS:
+                return
+
+            # Query currently revealed reservoirs
+            res_data = self.api.reservoirs(min_oil=1.0, top_k=400)
+            voxels = res_data.get("voxels") or []
+
+            # Group revealed voxels by reservoir ID
+            by_res: dict[int, list[tuple[float, int, int, int]]] = {}
+            for v in voxels:
+                vx, vy, vz = int(v["x"]), int(v["y"]), int(v["z"])
+                rid = v.get("reservoir_id")
+                if rid is not None:
+                    rid = int(rid)
+                    score = float(v.get("oil_estimate_bbl", 0.0)) * float(v.get("perm_estimate_md", 0.0))
+                    by_res.setdefault(rid, []).append((score, vx, vy, vz))
+
+            for rid in by_res:
+                by_res[rid].sort(reverse=True)
+
+            # Count tapped wells per reservoir
+            tapped: dict[int, int] = {}
+            for w in wells_now:
+                if w.get("type") == "production":
+                    rid = w.get("reservoir_id")
+                    if rid is not None:
+                        tapped[int(rid)] = tapped.get(int(rid), 0) + 1
+
+            # Pick target: least-tapped revealed reservoir under capacity cap (tie-break: richest)
+            cands = sorted(
+                (tapped.get(rid, 0), -by_res[rid][0][0], rid)
+                for rid in by_res
+                if tapped.get(rid, 0) < PER_RESERVOIR_CAP
+            )
+
+            if cands:
+                # Home in on the richest voxel of the selected reservoir if we haven't done so yet
+                target_rid = cands[0][2]
+                score, x, y, z = by_res[target_rid][0]
+                if target_rid not in self._homed:
+                    # Precise size-4 survey makes the estimate reliable
+                    if os.environ.get("VERBOSE"):
+                        print(f"  [Auto Survey] Precise home-survey on Reservoir {target_rid} at ({x}, {y})")
+                    r = self.api.survey(x=x, y=y, size=HOME_SURVEY_SIZE)
+                    if r.get("ok"):
+                        self._homed.add(target_rid)
+                        self._survey_seq += 1
+                        # Update surveyed_coords
+                        half = HOME_SURVEY_SIZE // 2
+                        for vx in range(max(0, x - half), min(32, x - half + HOME_SURVEY_SIZE)):
+                            for vy in range(max(0, y - half), min(32, y - half + HOME_SURVEY_SIZE)):
+                                self.surveyed_coords.add((vx, vy))
+                        return
+            else:
+                # Discovery sweep: no untapped revealed reservoirs under cap, sweep a new anchor.
+                # Pause sweeps after the first reservoir is found until refinery is built, unless no reservoir found yet.
+                has_tapped = len(tapped) > 0
+                if self._disc < len(DISC_ANCHORS) and (not has_tapped or len(refineries_now) >= 1):
+                    # Gate discovery by cash to avoid going insolvent early
+                    cash_floor = 40000.0 if not has_tapped else SURVEY_MIN_CASH
+                    if treasury > cash_floor:
+                        ax, ay = DISC_ANCHORS[self._disc]
+                        size = SURVEY_SIZE if self._disc < 2 else DISC_SMALL_SIZE
+                        if os.environ.get("VERBOSE"):
+                            print(f"  [Auto Survey] Discovery survey at anchor ({ax}, {ay}) with size {size}")
+                        r = self.api.survey(x=ax, y=ay, size=size)
+                        if r.get("ok"):
+                            self._disc += 1
+                            self._survey_seq += 1
+                            # Update surveyed_coords
+                            half = size // 2
+                            for vx in range(max(0, ax - half), min(32, ax - half + size)):
+                                for vy in range(max(0, ay - half), min(32, ay - half + size)):
+                                    self.surveyed_coords.add((vx, vy))
+                            return
+        except Exception as ex:
+            if os.environ.get("VERBOSE"):
+                print(f"  [Auto Survey Error] {ex}")
+
     def _auto_drill_all_reservoirs(self) -> None:
         """Finds all revealed reservoirs and ensures we drill the best non-overlapping wells."""
         try:
+            self._auto_survey()
             _state_check = self.api.state()
             _treasury = float(_state_check.get("treasury", 0.0))
             wells_now = _state_check.get("wells") or []
@@ -1378,22 +1483,16 @@ class LangGraphAgent(BaseAgent):
                         if dist < min_dist:
                             min_dist = dist
                     pipeline_cost = min_dist * 2000.0
+            if refineries_now:
+                total_needed = prod_cost + inj_cost + pipeline_cost + 20000.0
             else:
-                # No refinery exists yet! We must add refinery cost ($150k) and estimated pipeline cost to town hall
-                th_x, th_y = 16, 16
-                for t in state_now.get("tiles", []):
-                    if t.get("type") == "town_hall":
-                        th_x = int(t.get("x"))
-                        th_y = int(t.get("y"))
-                        break
-                dist = abs(pvx - th_x) + abs(pvy - th_y)
-                pipeline_cost = dist * 2000.0 + 150000.0
+                # No refinery exists yet. We only need the production well cost + a safety buffer (min $65k).
+                total_needed = max(65000.0, prod_cost + 20000.0)
 
-            total_needed = prod_cost + inj_cost + pipeline_cost + 20000.0
             if _treasury < total_needed:
                 if os.environ.get("VERBOSE"):
                     print(
-                        f"  [Auto Drill All] Skipping: treasury ${_treasury:,.0f} below required ${total_needed:,.0f} (includes refinery/pipelines if none exists)"
+                        f"  [Auto Drill All] Skipping: treasury ${_treasury:,.0f} below required ${total_needed:,.0f} (drill minimum cash floor)"
                     )
                 return
 
@@ -1410,52 +1509,6 @@ class LangGraphAgent(BaseAgent):
                 well_coords.add((pvx, pvy))
                 new_well = p_res.get("result", {})
                 producers.append(new_well)
-
-                has_valid_injector = False
-                for iw in injectors:
-                    ix = int(iw["x"])
-                    iy = int(iw["y"])
-                    iz = int(iw.get("target_z") or iw.get("z") or 0)
-                    valid_for_all = True
-                    for pw in producers:
-                        px = int(pw["x"])
-                        py = int(pw["y"])
-                        pz = int(pw.get("target_z") or pw.get("z") or 0)
-                        if max(abs(ix - px), abs(iy - py), abs(iz - pz)) <= 1:
-                            valid_for_all = False
-                            break
-                    if valid_for_all:
-                        has_valid_injector = True
-                        break
-
-                if not has_valid_injector and len(res_voxels) > 1:
-                    inj_voxel = self._find_best_injection_voxel(
-                        res_voxels, producers, well_coords, width, height, depth
-                    )
-                    if inj_voxel:
-                        ivx = int(inj_voxel["x"])
-                        ivy = int(inj_voxel["y"])
-                        ivz = int(inj_voxel["z"])
-                        if os.environ.get("VERBOSE"):
-                            print(
-                                f"  [Auto Drill All] Drilling supporting injection well in reservoir {rid} at ({ivx}, {ivy}) target_z={ivz}"
-                            )
-                        i_res = self.api.drill(x=ivx, y=ivy, target_z=ivz, well_type="injection")
-                        if i_res.get("ok"):
-                            inj_well_id = i_res.get("result", {}).get("id")
-                            if inj_well_id:
-                                self.api.control_well(well_id=inj_well_id, rate_bbl_day=50.0)
-                            well_coords.add((ivx, ivy))
-                        else:
-                            if os.environ.get("VERBOSE"):
-                                print(
-                                    f"    [Auto Drill All] Injection well drilling failed: {i_res}"
-                                )
-                    else:
-                        if os.environ.get("VERBOSE"):
-                            print(
-                                f"    [Auto Drill All] No suitable injection voxel found in reservoir {rid}"
-                            )
 
                 # Now deterministically build refinery if none exists, and connect the pipelines!
                 state_check_ref = self.api.state()
@@ -1592,6 +1645,7 @@ class LangGraphAgent(BaseAgent):
                 return
 
             ref_x, ref_y = best_cand
+            # Enforce a $20k treasury safety buffer to avoid entering reverse-compounding
             total_needed = 150000.0 + best_cost + 20000.0
             treasury = float(state_now.get("treasury", 0.0))
 
@@ -1629,8 +1683,10 @@ class LangGraphAgent(BaseAgent):
                 return
 
             treasury = float(state_now.get("treasury", 0.0))
-            # Keep a safety reserve of $45,000
-            if treasury < 45000.0:
+            refineries = [t for t in tiles if t.get("type") == "refinery"]
+            # If we don't have a refinery, save at least $280,000 to prioritize drilling and refinery.
+            refinery_target = 280000.0 if not refineries else 45000.0
+            if treasury < refinery_target:
                 return
 
             occupied = {(int(t["x"]), int(t["y"])) for t in tiles}
@@ -1696,6 +1752,7 @@ class LangGraphAgent(BaseAgent):
             self._auto_build_refinery()
             state_now = self.api.state()
             wells = state_now.get("wells") or []
+            day = int(state_now.get("day", 0))
 
             # --- AUTO HEAL ORPHAN PIPELINES ---
             try:
@@ -1749,6 +1806,13 @@ class LangGraphAgent(BaseAgent):
                             break
 
                     if not has_support:
+                        cur_rate = float(pw.get("current_rate_bbl_day", pw.get("yesterday_rate_bbl_day") or 0.0))
+                        setpoint = float(pw.get("setpoint_rate_bbl_day", 1.0))
+                        is_depleting = (cur_rate < 0.6 * setpoint) if setpoint > 10.0 else False
+                        res_producers = [w for w in wells if w.get("type") == "production" and w.get("reservoir_id") == p_res_id]
+                        no_injectors_yet = len(res_injectors.get(p_res_id, [])) == 0
+                        if not (is_depleting or (no_injectors_yet and len(res_producers) >= 2)):
+                            continue
                         # Query reservoirs to find candidate voxels
                         res_data = self.api.reservoirs(top_k=4096)
                         voxels = res_data.get("voxels") or []
@@ -1838,8 +1902,11 @@ class LangGraphAgent(BaseAgent):
                     pw_yesterday = pw.get("yesterday_rate_bbl_day", 0.0)
 
                     # Lean setpoint management to save power when well rate is k_eff-limited
-                    cur_rate = float(pw.get("current_rate_bbl_day", pw.get("yesterday_rate_bbl_day") or 0.0))
-                    target_rate = min(200.0, max(64.0, cur_rate * 1.25))
+                    if int(pw.get("drilled_day", 0)) == day:
+                        target_rate = 200.0
+                    else:
+                        cur_rate = float(pw.get("current_rate_bbl_day", pw.get("yesterday_rate_bbl_day") or 0.0))
+                        target_rate = min(200.0, max(64.0, cur_rate * 1.25))
 
                     if abs(pw_setpoint - target_rate) > 0.1:
                         if os.environ.get("VERBOSE"):
