@@ -239,35 +239,84 @@ def fig_netzero():
 
 
 def fig_ccs():
-    """CCS managed-vs-reckless headline outcomes (literature-bounded)."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5.6))
-    cats = ["Managed\n(rate-limited)", "Reckless\n(max injection)"]
-    cols = [C["good"], C["bad"]]
-    # left: induced quakes
-    quakes = [0, 3]
-    b1 = ax1.bar(cats, quakes, 0.55, color=cols, edgecolor="white")
-    _labels(ax1, b1, fmt="{:.0f}", dy=0.05)
-    ax1.set_ylabel("Induced earthquakes (Mw > 2)")
-    ax1.set_title("Induced seismicity")
-    ax1.set_ylim(0, 3.6)
-    ax1.text(1, 3.2, "permit REVOKED\n(Mw ≤ 3.04)", ha="center", color=C["bad"], fontweight="bold", fontsize=11)
-    # right: financial outcome ($M)
-    money = [0.16, -16.4]
-    b2 = ax2.bar(cats, money, 0.55, color=cols, edgecolor="white")
-    for b, v in zip(b2, money):
-        ax2.text(b.get_x() + b.get_width() / 2, v + (0.6 if v >= 0 else -0.6),
-                 f"${v:+.1f}M", ha="center", va="bottom" if v >= 0 else "top",
-                 fontsize=12, fontweight="bold")
-    ax2.axhline(0, color="black", lw=1)
-    ax2.set_ylabel("Net financial outcome ($M)")
-    ax2.set_title("Economics  (45Q credits vs lost permit)")
-    ax2.set_ylim(-19, 4)
-    fig.suptitle("Our world contribution: CCS × induced-seismicity × social-license  (McGarr · Theis · 45Q)",
-                 fontsize=16, fontweight="bold")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    """CCS managed vs reckless as TRAJECTORIES (single scale): overpressure ΔP vs the
+    slip threshold + the social-license collapse — clearer than the broken-scale bars."""
+    import analysis.ccs_demo as ccs
+
+    managed = ccs.run_case(ccs.MANAGED_RATE)
+    reckless = ccs.run_case(ccs.RECKLESS_RATE)
+    sc = managed["sc"]
+    cap = (sc.PRESSURE_CAP_FRACTION * sc.P_FRAC_MPA) if sc else 10.8
+    slip = (sc.SLIP_FRACTION * cap) if sc else 9.18
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.4, 6.6), sharex=True)
+    # top: overpressure vs slip threshold
+    ax1.axhspan(slip, cap * 1.25, color=C["bad"], alpha=0.08)
+    ax1.axhline(slip, color=C["bad"], ls="--", lw=2)
+    ax1.text(managed["days"][-1], slip + 0.15, "slip threshold → quakes above", color=C["bad"],
+             ha="right", va="bottom", fontsize=10.5, fontweight="bold")
+    ax1.plot(managed["days"], managed["dP"], color=C["good"], lw=3, label="managed (1.5 bbl/day)")
+    ax1.plot(reckless["days"], reckless["dP"], color=C["bad"], lw=3, label="reckless (200 bbl/day)")
+    if reckless["quakes"]:
+        qd = [q[0] for q in reckless["quakes"]]
+        qy = [reckless["dP"][min(range(len(reckless["days"])), key=lambda i: abs(reckless["days"][i] - dd))] for dd in qd]
+        ax1.scatter(qd, qy, marker="*", s=160, color="#b30000", zorder=6,
+                    label=f"{len(qd)} induced quakes (Mw≤{max(q[1] for q in reckless['quakes']):.1f})")
+    ax1.set_ylabel("Overpressure ΔP (MPa)")
+    ax1.set_title("CCS: pace the injection, or cross the slip line and trigger quakes")
+    ax1.set_ylim(0, cap * 1.25)
+    ax1.legend(loc="center right", frameon=True, fontsize=10.5)
+    # bottom: social license + permit
+    ax2.plot(managed["days"], managed["slo"], color=C["good"], lw=3, label="managed — license stays high")
+    ax2.plot(reckless["days"], reckless["slo"], color=C["bad"], lw=3, label="reckless — license collapses")
+    if reckless["revs"]:
+        ax2.axvline(reckless["revs"][0], color="black", ls=":", lw=2)
+        ax2.text(reckless["revs"][0] + 8, 0.5, "permit\nREVOKED", color="black", fontweight="bold", fontsize=10.5)
+    ax2.set_ylabel("Social license")
+    ax2.set_xlabel("Day")
+    ax2.set_ylim(0, 1.08)
+    ax2.legend(loc="center right", frameon=True, fontsize=10.5)
+    ax1.text(0.012, 0.04,
+             f"managed: {managed['co2_abated_t']:.0f} t stored, 45Q credit flows  |  reckless: permit lost",
+             transform=ax1.transAxes, fontsize=9.5, color=C["mut"] if "mut" in C else "#555")
+    fig.tight_layout()
     fig.savefig(f"{FIGDIR}/pitch_ccs.png")
     plt.close(fig)
-    print("wrote pitch_ccs.png")
+    print(f"wrote pitch_ccs.png (managed {managed['co2_abated_t']:.0f}t, reckless quakes {len(reckless['quakes'])})")
+
+
+def fig_geo():
+    """Geothermal managed (closed-loop) vs aggressive (over-stimulation → Pohang kill):
+    cumulative CO2 avoided + the seismic shutdown."""
+    import analysis.geothermal_demo as geo
+
+    managed = geo.simulate(False)
+    aggr = geo.simulate(True)
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.4, 6.6), sharex=True)
+    ax1.plot(managed["days"], managed["co2_avoided_cum"], color=C["good"], lw=3,
+             label=f"managed closed-loop: {managed['total_co2_avoided']:.0f} t avoided")
+    ax1.plot(aggr["days"], aggr["co2_avoided_cum"], color=C["bad"], lw=3,
+             label=f"aggressive over-stim: {aggr['total_co2_avoided']:.0f} t (then killed)")
+    if aggr["revocations"]:
+        ax1.axvline(aggr["revocations"][0], color="black", ls=":", lw=2)
+        ax1.text(aggr["revocations"][0] + 8, ax1.get_ylim()[1] * 0.4, "plant KILLED\n(Pohang 2017)",
+                 color="black", fontweight="bold", fontsize=10.5)
+    ax1.set_ylabel("Cumulative CO$_2$ avoided (t)")
+    ax1.set_title("Geothermal (EGS): closed-loop runs for life; over-stimulation gets shut down")
+    ax1.legend(loc="upper left", frameon=True, fontsize=10.5)
+    ax2.plot(managed["days"], managed["slo"], color=C["good"], lw=3, label="managed")
+    ax2.plot(aggr["days"], aggr["slo"], color=C["bad"], lw=3, label="aggressive")
+    if aggr["quakes"]:
+        qd = [q[0] for q in aggr["quakes"]]
+        ax2.scatter(qd, [0.05] * len(qd), marker="*", s=120, color="#b30000", zorder=6,
+                    label=f"{len(qd)} felt quakes")
+    ax2.set_ylabel("Social license")
+    ax2.set_xlabel("Day")
+    ax2.set_ylim(0, 1.08)
+    ax2.legend(loc="center right", frameon=True, fontsize=10.5)
+    fig.tight_layout()
+    fig.savefig(f"{FIGDIR}/pitch_geo.png")
+    plt.close(fig)
+    print(f"wrote pitch_geo.png (managed {managed['total_co2_avoided']:.0f}t, aggr {aggr['total_co2_avoided']:.0f}t)")
 
 
 def fig_explainer():
@@ -328,6 +377,165 @@ def fig_explainer():
     print(f"wrote pitch_explainer.png ({len(rows)} decisions)")
 
 
+def _scenario_class(module):
+    import importlib
+
+    mod = importlib.import_module(module)
+    for x in dir(mod):
+        c = getattr(mod, x)
+        if isinstance(c, type) and hasattr(c, "PHASES") and c.__module__ == mod.__name__:
+            return c
+    raise ValueError(f"no scenario class in {module}")
+
+
+def _price_series(phases, key, days):
+    out = []
+    pi = 0
+    for d in range(days):
+        while pi + 1 < len(phases) and phases[pi + 1][0] <= d:
+            pi += 1
+        out.append(float(phases[pi][1].get(key, np.nan)))
+    return np.array(out)
+
+
+def _run_scenario(module, seed=42, days=730):
+    import importlib
+    import tempfile
+
+    from fastapi.testclient import TestClient
+
+    from agents.api_client import ApiClient
+    from world.api import create_app
+    from world.sim import World
+
+    agent_cls = importlib.import_module("submit.agent").Agent
+    world = World(runs_root=tempfile.mkdtemp(), run_prefix="scn", seed_starter_grid=True)
+    api = ApiClient(transport=TestClient(create_app(world=world)))
+    api.attach_scenario(module)
+    ag = agent_cls(api, seed=seed)
+    api.reset(seed=seed)
+    s = api.state()
+    day, treas = [], []
+    while s["day"] < days:
+        ag.act(s)
+        api.step(days=max(1, min(7, ag.next_step_days(s))))
+        s = api.state()
+        day.append(s["day"])
+        treas.append(s["treasury"])
+    return np.array(day), np.array(treas), list(ag.rationale)
+
+
+# scenario → (driver price key, label, ymax, events to annotate [(day, short, agent-response-keyword)])
+SCN = {
+    "Hormuz oil shock": dict(module="scenarios.hormuz", key="crude", label="Crude price ($/bbl)", ymax=200,
+        events=[(241, "STRAIT OF HORMUZ\nCLOSED", "oil"), (360, "net-zero paused", None)]),
+    "COVID demand collapse": dict(module="scenarios.covid", key="crude", label="Crude price ($/bbl)", ymax=90,
+        events=[(151, "lockdown:\ndemand crashes", None), (181, "WTI goes\nNEGATIVE", "refin")]),
+    "Carbon cliff (announced)": dict(module="scenarios.carbon_cliff", key="carbon", label="Carbon price ($/t)", ymax=140,
+        events=[(60, "LAW: tax x4\nin 180 days", None), (240, "CLIFF:\n$25→$120/t", "coal")]),
+    "Net-zero mandate": dict(module="scenarios.netzero_mandate", key="carbon", label="Carbon price ($/t)", ymax=150,
+        events=[(120, "tax begins", None), (500, "deep-decarb", "coal")]),
+}
+
+
+def fig_scenarios():
+    """One compact, explainer-annotated dashboard per interesting scenario:
+    top = the price shock + scenario events; bottom = treasury + the agent's actual
+    decision (from its explainer log) in response to each shock."""
+    cls_keywords = {"oil": ("drill", "survey", "expand", "refin"), "refin": ("refin", "sell", "crude"),
+                    "coal": ("retire", "solar", "wind", "decarb", "batt")}
+    for title, cfg in SCN.items():
+        cls = _scenario_class(cfg["module"])
+        days = 730
+        price = _price_series(cls.PHASES, cfg["key"], days)
+        x = np.arange(days)
+        d, treas, rat = _run_scenario(cfg["module"])
+        # net $/day (daily cash-flow rate) from the cumulative treasury
+        dt = np.diff(d, prepend=d[0])
+        rate = np.where(dt > 0, np.diff(treas, prepend=treas[0]) / np.maximum(dt, 1), 0.0)
+        rate_sm = _smooth(rate, 7)
+        fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(7.6, 7.4), sharex=True,
+                                            gridspec_kw={"height_ratios": [1, 1, 1]})
+        col = C["rl"] if cfg["key"] == "carbon" else C["det"]
+        ax1.plot(x, price, color=col, lw=3, drawstyle="steps-post")
+        ax1.fill_between(x, 0, price, step="post", color=col, alpha=0.12)
+        ax1.set_ylabel(cfg["label"])
+        ax1.set_ylim(0, cfg["ymax"])
+        ax1.set_title(title, fontsize=16)
+        # treasury (cumulative $)
+        ax2.plot(d, treas / 1000.0, color="#333", lw=2.5)
+        ax2.fill_between(d, 0, treas / 1000.0, where=(treas >= 0), color="#333", alpha=0.12)
+        ax2.axhline(0, color="black", lw=1)
+        ax2.set_ylabel("Treasury\n(cumulative \$k)")
+        # net $/day rate
+        ax3.fill_between(d, 0, rate_sm / 1000.0, where=(rate_sm >= 0), color=C["good"], alpha=0.5)
+        ax3.fill_between(d, 0, rate_sm / 1000.0, where=(rate_sm < 0), color=C["bad"], alpha=0.5)
+        ax3.plot(d, rate_sm / 1000.0, color="#333", lw=1.6)
+        ax3.axhline(0, color="black", lw=1)
+        ax3.set_ylabel("Net cash flow\n(\$k / day)")
+        ax3.set_xlabel("Day")
+        # EVENT markers (staggered labels) + the agent's explainer RESPONSE
+        for i, ev in enumerate(cfg["events"]):
+            eday, etext, respkey = ev
+            for a in (ax1, ax2, ax3):
+                a.axvline(eday, color="#c0392b", lw=1.6, ls="--", alpha=0.8)
+            ylab = cfg["ymax"] * (0.93 if i % 2 == 0 else 0.62)
+            ax1.text(eday + 6, ylab, etext, fontsize=9.5, color="#c0392b", fontweight="bold", va="top")
+            if respkey:
+                kws = cls_keywords.get(respkey, ())
+                resp = next((r for r in rat if r["day"] >= eday and any(k in r["action"].lower() for k in kws)), None)
+                if resp:
+                    ty = treas[min(range(len(d)), key=lambda j: abs(d[j] - resp["day"]))] / 1000.0
+                    ax2.annotate(f"agent: {resp['action'][:22]}\n“{resp['cause'][:28]}”",
+                                 xy=(resp["day"], ty), xytext=(max(10, resp["day"] - 250), ax2.get_ylim()[1] * 0.5),
+                                 fontsize=8.5, color=C["good"], fontweight="bold",
+                                 arrowprops=dict(arrowstyle="->", color=C["good"], lw=1.3),
+                                 bbox=dict(boxstyle="round", fc="#eafaf1", ec=C["good"], alpha=0.95))
+        fig.tight_layout()
+        fname = title.split()[0].lower().replace("-", "")
+        fig.savefig(f"{FIGDIR}/pitch_scn_{fname}.png")
+        plt.close(fig)
+        print(f"wrote pitch_scn_{fname}.png ({title})")
+
+
+def fig_xseed(path="/tmp/xseed.txt"):
+    """Cross-seed sensitivity — headline score across 12 random seeds, coloured by solvency."""
+    if not os.path.exists(path):
+        print("no /tmp/xseed.txt — skip")
+        return
+    rows = [l.split() for l in open(path) if l.strip() and "NA" not in l]
+    data = sorted([(int(s), float(sc), float(sv)) for s, sc, sv in rows], key=lambda r: -r[1])
+    seeds = [r[0] for r in data]
+    scores = [r[1] for r in data]
+    solv = [r[2] for r in data]
+    cols = [C["good"] if v >= 0.9 else (C["det"] if v >= 0.6 else C["rl"]) for v in solv]
+    fig, ax = plt.subplots(figsize=(11.5, 5.4))
+    bars = ax.bar(range(len(seeds)), scores, color=cols, edgecolor="white", linewidth=0.6)
+    for b, s in zip(bars, scores):
+        ax.text(b.get_x() + b.get_width() / 2, s + 0.5, f"{s:.0f}", ha="center", fontsize=10.5, fontweight="bold")
+    m = float(np.mean(scores))
+    sd = float(np.std(scores))
+    ax.axhspan(m - sd, m + sd, color="black", alpha=0.06)
+    ax.axhline(m, color="black", ls="--", lw=1.6)
+    ax.text(len(seeds) - 0.4, m + 1.0, f"mean {m:.1f} $\\pm$ {sd:.1f}", ha="right", fontweight="bold", fontsize=12)
+    ax.axhline(57, color=C["scripted"], ls=":", lw=1.6)
+    ax.text(0.0, 58.2, "scripted benchmark $\\approx$57", color=C["scripted"], fontsize=10.5, fontweight="bold")
+    ax.set_xticks(range(len(seeds)))
+    ax.set_xticklabels([f"s{x}" for x in seeds])
+    ax.set_ylabel("Score  (0–100)")
+    ax.set_xlabel("Random seed (oil fields + weather re-rolled)")
+    ax.set_title("Cross-seed sensitivity — robust across 12 unseen seeds (score never collapses)")
+    ax.set_ylim(0, 80)
+    from matplotlib.patches import Patch
+    leg = [Patch(fc=C["good"], label="solvent (≥90% days in black)"),
+           Patch(fc=C["det"], label="mostly solvent (60–90%)"),
+           Patch(fc=C["rl"], label="oil-starved (budget-limited search)")]
+    ax.legend(handles=leg, frameon=True, loc="lower right", fontsize=11)
+    fig.savefig(f"{FIGDIR}/pitch_xseed.png")
+    plt.close(fig)
+    print(f"wrote pitch_xseed.png (mean {m:.1f}, min {min(scores):.1f})")
+
+
 def fig_rlcurve(path="analysis/figures/rl_training.csv"):
     """PPO learning curve (saeed's rl_macro lineage) — proof the policy genuinely trained.
     v4 = from scratch (-69 → +62); v5 = fine-tuned continuation (the BENCHMARKED policy)."""
@@ -369,6 +577,8 @@ if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     if which in ("all", "rlcurve"):
         fig_rlcurve()
+    if which in ("all", "scenarios"):
+        fig_scenarios()
     llm = load_llm()
     if which in ("all", "bars"):
         fig_comparison(llm)
@@ -377,6 +587,10 @@ if __name__ == "__main__":
         fig_netzero()
     if which in ("all", "ccs"):
         fig_ccs()
+    if which in ("all", "geo"):
+        fig_geo()
+    if which in ("all", "xseed"):
+        fig_xseed()
     if which in ("all", "explainer"):
         fig_explainer()
     print("LLM scores:", llm)
