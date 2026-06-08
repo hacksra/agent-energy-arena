@@ -18,8 +18,11 @@ ROOT = "/home/rn2038/Projects/EAGE2026/repos/agent-energy-arena"
 PY = "/home/rn2038/anaconda3/envs/eage2026/bin/python"
 DAYS = 730
 SEED = 42
-AGENTS = [("Our agent (cfg19)", "submit.agent"), ("Scripted baseline", "agents.scripted.agent")]
-SCENARIOS = ["baseline", "economy_stress", "grid_stress", "covid", "hormuz", "ukraine"]
+AGENTS = [("Deterministic (ours)", "submit.agent"),
+          ("LLM (news-aware)", "submit_llm.agent"),
+          ("Scripted baseline (base code)", "agents.scripted.agent")]
+SCENARIOS = ["baseline", "economy_stress", "grid_stress", "covid", "hormuz", "ukraine",
+             "netzero_mandate", "carbon_cliff"]
 
 
 def run(agent_mod, scen):
@@ -45,17 +48,18 @@ with ThreadPoolExecutor(max_workers=12) as ex:
         res[ai, si] = v if v is not None else 0.0
 
 fig, ax = plt.subplots(figsize=(13, 6.5)); fig.patch.set_facecolor("white"); ax.set_facecolor("white")
-x = np.arange(len(SCENARIOS)); width = 0.36
-colors = ["#e63946", "#9aa0aa"]
+x = np.arange(len(SCENARIOS)); width = 0.27
+colors = ["#e63946", "#2a9d8f", "#9aa0aa"]
 for ai, (al, am) in enumerate(AGENTS):
-    bars = ax.bar(x + (ai - 0.5) * width, res[ai], width, label=al, color=colors[ai], edgecolor="#222", linewidth=0.5)
+    bars = ax.bar(x + (ai - 1) * width, res[ai], width, label=al, color=colors[ai], edgecolor="#222", linewidth=0.5)
     for b, v in zip(bars, res[ai]):
-        ax.text(b.get_x() + b.get_width() / 2, v + 0.6, f"{v:.0f}", ha="center", fontsize=9, fontweight="bold")
-ax.set_xticks(x); ax.set_xticklabels([s.replace("_", "\n") for s in SCENARIOS], fontsize=10)
+        ax.text(b.get_x() + b.get_width() / 2, v + 0.6, f"{v:.0f}", ha="center", fontsize=8, fontweight="bold")
+ax.set_xticks(x); ax.set_xticklabels([s.replace("_", "\n") for s in SCENARIOS], fontsize=9)
 ax.set_ylabel("Headline score (0-100)", fontsize=11); ax.set_ylim(0, 100)
 ax.axhline(np.mean(res[0]), color="#e63946", ls="--", lw=1, alpha=0.6)
 ax.set_title(f"Agent comparison — headline score across scenarios (seed {SEED}, 2-yr)\n"
-             f"our mean {np.mean(res[0]):.1f}  vs  baseline mean {np.mean(res[1]):.1f}", fontsize=13)
+             f"deterministic {np.mean(res[0]):.1f} · LLM {np.mean(res[1]):.1f} · baseline {np.mean(res[2]):.1f}  "
+             f"(LLM wins where foresight matters: carbon_cliff)", fontsize=12)
 ax.legend(fontsize=11, loc="upper right"); ax.grid(True, axis="y", color="#eee")
 os.makedirs("analysis/figures", exist_ok=True)
 fig.savefig("analysis/figures/comparison.jpg", dpi=120, facecolor="white", bbox_inches="tight", pil_kwargs={"quality": 90})
