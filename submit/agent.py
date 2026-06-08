@@ -135,8 +135,14 @@ class Agent(ScriptedAgent):
         nsolar = sum(1 for ti in tiles if ti.get("type") == "solar_farm")
         pop = int(state.get("population", 0)); jobs = int(state.get("jobs_total", 0))
         cap = int(state.get("housing_capacity", 0)); happy = float(state.get("happiness", 1.0))
-        carbon = float(cfg.get("carbon_price", 25.0) or 25.0)
         td = state.get("today", {}) or {}
+        # LIVE carbon price: cfg.carbon_price is a STALE snapshot (stuck at the initial
+        # value even as a scenario ramps it to $200), so derive the TRUE price from the
+        # actual daily carbon cost / emissions. This is what lets us react to a net-zero
+        # ramp the reactive snapshot would miss entirely.
+        co2_t = float(td.get("co2_emitted_t", 0.0) or 0.0)
+        carbon = (float(td.get("carbon_cost", 0.0) or 0.0) / co2_t) if co2_t > 0.5 \
+            else float(cfg.get("carbon_price", 25.0) or 25.0)
         total_prod = sum(float(wl.get("current_rate_bbl_day") or 0.0) for wl in wells if wl.get("type") == "production")
         blackout = float(td.get("blackout_hours", 0.0) or 0.0) > 0
 
@@ -201,27 +207,42 @@ class Agent(ScriptedAgent):
             primary, cause, forecast = "drill injection well", "pressure-support a depleting producer", "+oil rate from tired wells"
 
         nbatt = sum(1 for ti in tiles if ti.get("type") == "battery")
-        # G+) RELIABILITY (LLM's anticipatory edge): when the battery target has been
-        # raised above the lean default (LLM saw grid-stress news / a recent blackout),
-        # PRE-BUILD batteries first — clean firm storage that prevents blackouts with NO
-        # carbon/R penalty. The deterministic core keeps the lean default → this is dormant.
-        if nref >= 1 and t > self.p_reserve and nbatt < self.p_max_battery and self.p_max_battery > MAX_BATTERY:
-            if self._build_plant("battery", t, cx, cy, w, h, occ):
-                primary, cause, forecast = "build battery (reliability)", "anticipate grid stress — clean firm backup", "prevent blackout, R-neutral"
-
-        # 4) decarbonise + full renewable toolset: solar, WIND, BATTERY (+ retire coal when safe)
+        # 4) decarbonise + full renewable toolset. At a high LIVE carbon price ("deep"
+        # regime) push solar/wind/BATTERY caps WAY up so fossil generation (and its ruinous
+        # carbon cost) is squeezed out — net-zero survival is about displacing fuel burn.
         decarb = carbon > self.p_decarb
-        eff_solar = self.p_max_solar + (4 if decarb else 0)
+        deep = carbon > 90.0
+        eff_solar = self.p_max_solar + (4 if decarb else 0) + (6 if deep else 0)
+        eff_wind = self.p_max_wind + (4 if deep else 0)
+        eff_batt = max(self.p_max_battery, 5) if deep else self.p_max_battery
         nwind = sum(1 for ti in tiles if ti.get("type") == "wind_turbine")
-        if t > self.p_reserve and nsolar < eff_solar:
+        # reliability / deep-decarb battery: pre-build clean storage when the LLM raised the
+        # target (grid-stress anticipation) OR carbon is high (displace fossil firming).
+        if nref >= 1 and t > self.p_reserve and nbatt < eff_batt and eff_batt > MAX_BATTERY:
+            if self._build_plant("battery", t, cx, cy, w, h, occ):
+                primary, cause, forecast = "build battery", "clean firm storage (anticipate stress / cut fossil)", "prevent blackout + displace fuel, R-neutral"
+        elif t > self.p_reserve and nsolar < eff_solar:
             if self._build_plant("solar_farm", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build solar", "lift renewable share / cut carbon", "R↑, fuel↓"
-        elif t > self.p_reserve and nwind < self.p_max_wind:
+        elif t > self.p_reserve and nwind < eff_wind:
             if self._build_plant("wind_turbine", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build wind turbine", "diversify renewables (covers low-sun hours)", "R↑"
-        elif t > self.p_reserve and nbatt < self.p_max_battery:
+        elif t > self.p_reserve and nbatt < eff_batt:
             if self._build_plant("battery", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build battery", "firm the renewables", "store surplus → cover evening peak"
+
+        # 4b) DEEP DECARBONISE under carbon pressure: at a high LIVE carbon price the coal
+        #     plant (0.9 t/MWh + 25% min-run) is ruinous — RETIRE it once gas alone can
+        #     cover peak (gas is 0.4 t/MWh, less than half coal's carbon). This is what
+        #     stops the net-zero-mandate late-game bleed; on-theme "coding to net-zero".
+        if ncoal >= 1 and carbon > 90.0 and ngas >= 1:
+            peak_now = self._true_peak(pop, td, wells, nref)
+            if ngas * GAS_KW >= peak_now:
+                coal = next((ti for ti in tiles if ti.get("type") == "coal_plant"), None)
+                if coal:
+                    r = self.api.demolish(int(coal["x"]), int(coal["y"]))
+                    if isinstance(r, dict) and r.get("ok"):
+                        primary, cause, forecast = "RETIRE coal plant", f"live carbon ${carbon:.0f}/t — coal ruinous", "cut carbon cost; gas+renewables cover"
 
         # 5) B) BANK: grow the city only AFTER the oil engine exists, only to the
         #    soft cap (to staff the oil), then accumulate (don't burn oil cash on a big city).
