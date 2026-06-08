@@ -27,9 +27,10 @@ class DirectWorldClient(ApiClient):
     def forecast(self, hours=24): return self.world.forecast(hours=hours)
 
 
-def collect_random_dataset(out_path: Path, episodes: int = 10, game_days: int = 730):
+def collect_dataset(out_path: Path, episodes: int = 10, game_days: int = 730, epsilon: float = 0.3):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     from world.scoring import compute_score
+    from agents.optimized.agent import analyze_state
     
     with open(out_path, "w") as f:
         for ep in range(episodes):
@@ -53,14 +54,56 @@ def collect_random_dataset(out_path: Path, episodes: int = 10, game_days: int = 
                 executor._refresh_setpoints(obs)
                 
                 vec = extract_features(obs, executor)
-                action_idx = random.randint(0, len(ACTION_NAMES) - 1)
-                req_action = ACTION_NAMES[action_idx]
                 
+                # Epsilon-Greedy Data Collection using Optimized Advice
+                if random.random() < epsilon:
+                    req_action = random.choice(ACTION_NAMES)
+                else:
+                    advice = analyze_state(obs)
+                    prio = advice.macro_priority
+                    if prio == "bootstrap": req_action = "bootstrap_revenue"
+                    elif prio == "stabilize_power": 
+                        if advice.counts.get("refinery", 0) > 0 and float(obs.get("treasury", 0)) > 100000:
+                            req_action = "build_gas_peaker"
+                        else:
+                            req_action = "build_coal_plant"
+                    elif prio == "rebuild_cash": req_action = "recover_cash"
+                    elif prio == "add_housing": req_action = "grow_housing"
+                    elif prio == "add_jobs": req_action = "grow_jobs"
+                    elif prio == "raise_renewables":
+                        req_action = "build_solar_farm" if advice.counts.get("solar_farm", 0) < 8 else "build_wind_turbine"
+                    elif prio == "oil_upside":
+                        if advice.counts.get("production", 0) == 0:
+                            if not obs.get("reservoirs_revealed", {}).get("top_k"):
+                                req_action = "survey_oil_field"
+                            else:
+                                req_action = "drill_production_well"
+                        elif advice.counts.get("refinery", 0) == 0:
+                            req_action = "build_refinery_network"
+                        else:
+                            req_action = "drill_production_well"
+                    else:
+                        if advice.counts.get("park", 0) < 6 and executor.is_action_feasible("add_parks", obs):
+                            req_action = "add_parks"
+                        elif executor.is_action_feasible("build_industrial", obs):
+                            req_action = "build_industrial"
+                        elif executor.is_action_feasible("decommission_fossil_fuel", obs):
+                            req_action = "decommission_fossil_fuel"
+                        else:
+                            req_action = "do_nothing"
+                
+                # Fallback safety validation
+                if req_action not in ACTION_NAMES or not executor.is_action_feasible(req_action, obs):
+                    req_action = executor.best_fallback_action(obs)
+                    
+                action_idx = ACTION_NAMES.index(req_action)
                 exec_action, repaired, _ = executor.repair_action(req_action, obs)
                 executor.execute(exec_action, obs)
                 
-                # Step 7 days
-                api.step(days=7)
+                # Dynamic Step Cadence (Crucial!)
+                crisis = not executor.is_idle_safe(obs)
+                days_to_step = 1 if crisis else 7
+                api.step(days=days_to_step)
                 next_obs = api.state()
                 snapshots.append({
                     "treasury": float(next_obs.get("treasury", 0.0)),
@@ -159,7 +202,7 @@ def main():
     args = parser.parse_args()
     
     if args.collect:
-        collect_random_dataset(args.collect, episodes=args.episodes, game_days=args.days)
+        collect_dataset(args.collect, episodes=args.episodes, game_days=args.days)
     elif args.dataset:
         train_fqi(args.dataset, args.model_out, iterations=args.iterations)
     else:
