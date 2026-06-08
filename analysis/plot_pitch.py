@@ -328,34 +328,41 @@ def fig_explainer():
     print(f"wrote pitch_explainer.png ({len(rows)} decisions)")
 
 
-def fig_rlcurve(path="/tmp/rl_training.csv", version="v4"):
-    """PPO learning curve (from saeed's branch) — proof the policy genuinely trained."""
+def fig_rlcurve(path="analysis/figures/rl_training.csv"):
+    """PPO learning curve (saeed's rl_macro lineage) — proof the policy genuinely trained.
+    v4 = from scratch (-69 → +62); v5 = fine-tuned continuation (the BENCHMARKED policy)."""
     import csv
 
     if not os.path.exists(path):
-        print("no rl_training.csv — skip learning curve")
+        print(f"no {path} — skip learning curve")
         return
-    rw = np.array([float(r["ep_rew_mean"]) for r in csv.DictReader(open(path)) if r["version"] == version])
-    if len(rw) < 10:
+    rows = list(csv.DictReader(open(path)))
+    v4 = np.array([float(r["ep_rew_mean"]) for r in rows if r["version"] == "v4"])
+    v5 = np.array([float(r["ep_rew_mean"]) for r in rows if r["version"] == "v5"])
+    if len(v4) < 10:
         print("too few rl points — skip")
         return
-    x = np.arange(len(rw))
-    sm = _smooth(rw, 41)
+    s4 = _smooth(v4, 41)
+    s5 = _smooth(v5, 31)
+    x4 = np.arange(len(v4))
+    x5 = np.arange(len(v4), len(v4) + len(v5))  # v5 resumes after v4
     fig, ax = plt.subplots(figsize=(7.2, 4.6))
-    ax.plot(x, rw, color=C["rl"], alpha=0.22, lw=1)
-    ax.plot(x, sm, color=C["rl"], lw=3.2, label="episode reward (smoothed)")
+    ax.plot(x4, v4, color=C["rl"], alpha=0.16, lw=1)
+    ax.plot(x4, s4, color=C["rl"], alpha=0.5, lw=2.4, label="v4 — trained from scratch")
+    ax.plot(x5, s5, color=C["rl"], lw=3.4, label="v5 — fine-tuned (benchmarked)")
     ax.axhline(0, color="black", lw=0.9, ls=":")
-    ax.annotate("starts clueless", xy=(x[5], sm[5]), xytext=(0.06, 0.18), textcoords=ax.transAxes,
+    ax.annotate("starts clueless", xy=(x4[4], s4[4]), xytext=(0.05, 0.30), textcoords=ax.transAxes,
                 fontsize=11, color=C["rl"], fontweight="bold", arrowprops=dict(arrowstyle="->", color=C["rl"]))
-    ax.annotate("learns to run the city", xy=(x[-30], sm[-30]), xytext=(0.42, 0.55), textcoords=ax.transAxes,
+    ax.annotate("learns to run the city", xy=(x5[len(x5) // 2], s5[len(s5) // 2]),
+                xytext=(0.40, 0.45), textcoords=ax.transAxes,
                 fontsize=11, color=C["rl"], fontweight="bold", arrowprops=dict(arrowstyle="->", color=C["rl"]))
-    ax.set_xlabel("Training updates  (1.4M sim-steps)")
+    ax.set_xlabel("Training updates  (→ 1.4M sim-steps)")
     ax.set_ylabel("Mean episode reward")
     ax.set_title("The PPO genuinely learns to play")
     ax.legend(frameon=True, loc="lower right")
     fig.savefig(f"{FIGDIR}/pitch_rlcurve.png")
     plt.close(fig)
-    print("wrote pitch_rlcurve.png")
+    print(f"wrote pitch_rlcurve.png (v4 {len(v4)}pts, v5 {len(v5)}pts)")
 
 
 if __name__ == "__main__":
