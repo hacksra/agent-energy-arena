@@ -49,7 +49,7 @@ COAL_PROX_RADIUS = 5
 TARGET_PRODUCERS = 10        # TAP ALL 5 reservoirs (home-and-drill, cap 3/reservoir)
 QUALITY_OILPERM = 1_729_000.0  # (legacy; _oil_engine drills best-in-reservoir, not gated)
 DRILL_MIN_CASH = 65_842.0
-REFINERY_MIN_CASH = 136_534.0  # build the +91% engine early
+REFINERY_MIN_CASH = 136_534.0  # ES-optimized (lower gates hurt baseline R without fixing economy_stress)
 BANK_RESERVE = 132_280.0     # bank cash: only grow the city above this (B)
 HAPPY_TARGET = 1.165
 MAX_TARGET_SOLAR = 4
@@ -59,6 +59,13 @@ HOUSING_HEADROOM = 7
 PROD_SETPOINT_FLOOR = 64.0
 RESERVE_MARGIN = 1.25        # firm vs true peak (G)
 DECARB_CARBON = 40.0
+# Refine-when-poor / sell-crude-when-rich: refining is +91% revenue but power-hungry
+# (200 kWh/bbl → coal → crashes renewable-share R + happiness). When treasury is low
+# (survival, e.g. crude-collapse) refine at full throughput; when rich (treasury
+# saturates the tanh score anchor) refine LEAN so the grid stays a connected hub
+# without the coal-driven R-crash.
+REFINE_FULL_BELOW = 80_000.0   # only refine full near insolvency (survival); else lean
+REFINE_LEAN_RATE = 35.0
 MAX_WIND = 3                 # full-toolset: diversify renewables (night/low-sun)
 MAX_BATTERY = 2             # firm storage
 MAX_INDUSTRIAL = 1         # high-value jobs/revenue (powered) — showcase + revenue
@@ -103,6 +110,12 @@ class Agent(ScriptedAgent):
         self.p_survey_cash = _f("AEA_SURVEY_CASH", SURVEY_MIN_CASH)
         self.p_margin = _f("AEA_RESERVE_MARGIN", RESERVE_MARGIN)
         self.p_decarb = _f("AEA_DECARB_CARBON", DECARB_CARBON)
+        # reliability knobs — the LLM raises these to PRE-BUILD clean firm backup
+        # (battery = zero-carbon) when it anticipates grid stress → prevents blackouts
+        # without the R penalty. Deterministic core leaves them at the lean defaults.
+        self.p_max_battery = _i("AEA_MAX_BATTERY", MAX_BATTERY)
+        self.p_max_gas = _i("AEA_MAX_GAS", 3)
+        self.p_max_wind = _i("AEA_MAX_WIND", MAX_WIND)
 
     def next_step_days(self, state: dict[str, Any]) -> int:
         return 1 if state.get("active_events") else 7
@@ -171,7 +184,7 @@ class Agent(ScriptedAgent):
         # NOTE: forcing MORE/earlier gas to kill the last ~4 blackout-days/2yr CRASHES
         # the score (70→57) by starving the delicate oil-engine cash sequencing — so we
         # accept the rare blackouts. (Finding: blackout-proofing costs more than it saves.)
-        need_gas = (firm < self.p_margin * peak or ngas < 2) and ngas < 3
+        need_gas = (firm < self.p_margin * peak or ngas < 2) and ngas < self.p_max_gas
         if need_gas and t > self.p_reserve and nref >= 1:
             if self._build_gas_peaker_with_supply(t, cx, cy, w, h, occ, tiles):
                 primary, cause, forecast = "build gas peaker", "firm backup (N-1 vs plant failure)", "avoid blackout"
@@ -187,18 +200,26 @@ class Agent(ScriptedAgent):
             self._drill_injection_same_reservoir(wells, vox, occ, w, h)
             primary, cause, forecast = "drill injection well", "pressure-support a depleting producer", "+oil rate from tired wells"
 
+        nbatt = sum(1 for ti in tiles if ti.get("type") == "battery")
+        # G+) RELIABILITY (LLM's anticipatory edge): when the battery target has been
+        # raised above the lean default (LLM saw grid-stress news / a recent blackout),
+        # PRE-BUILD batteries first — clean firm storage that prevents blackouts with NO
+        # carbon/R penalty. The deterministic core keeps the lean default → this is dormant.
+        if nref >= 1 and t > self.p_reserve and nbatt < self.p_max_battery and self.p_max_battery > MAX_BATTERY:
+            if self._build_plant("battery", t, cx, cy, w, h, occ):
+                primary, cause, forecast = "build battery (reliability)", "anticipate grid stress — clean firm backup", "prevent blackout, R-neutral"
+
         # 4) decarbonise + full renewable toolset: solar, WIND, BATTERY (+ retire coal when safe)
         decarb = carbon > self.p_decarb
         eff_solar = self.p_max_solar + (4 if decarb else 0)
         nwind = sum(1 for ti in tiles if ti.get("type") == "wind_turbine")
-        nbatt = sum(1 for ti in tiles if ti.get("type") == "battery")
         if t > self.p_reserve and nsolar < eff_solar:
             if self._build_plant("solar_farm", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build solar", "lift renewable share / cut carbon", "R↑, fuel↓"
-        elif t > self.p_reserve and nwind < MAX_WIND:
+        elif t > self.p_reserve and nwind < self.p_max_wind:
             if self._build_plant("wind_turbine", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build wind turbine", "diversify renewables (covers low-sun hours)", "R↑"
-        elif t > self.p_reserve and nbatt < MAX_BATTERY:
+        elif t > self.p_reserve and nbatt < self.p_max_battery:
             if self._build_plant("battery", t, cx, cy, w, h, occ):
                 primary, cause, forecast = "build battery", "firm the renewables", "store surplus → cover evening peak"
 
@@ -220,12 +241,25 @@ class Agent(ScriptedAgent):
             if self._demolish_spent(state):
                 primary, cause, forecast = "demolish spent refinery/pipeline", "oil depleted, refinery idle", "cut opex, preserve cash"
 
-        # NOTE: we deliberately do NOT force full refining. Refining is power-hungry
-        # (200 kWh/bbl) → needs coal → crashes the renewable-share axis (R, 20%), while
-        # the treasury axis is already saturated (tanh past $300k). So aggressive
-        # refining LOWERS the score ~7 pts. The BFS router (above) connects what it can
-        # at drill time (partial refining for the +91% on cheap-crude scenarios) without
-        # the R-crash. "Refining is a score trap" — an energy-transition finding.
+        # #4 SENSIBLE GRID: connect any ORPHAN production well to the refinery so the
+        # oil operation is a coherent connected hub (no scattered disconnected wells).
+        # Uses the engine's own orphan_well_ids ground truth; one well/turn to avoid
+        # intra-turn stale-tile races. Refining is power-hungry (200 kWh/bbl → R/happiness
+        # cost), so this is the demo-honest "connected hub" — the refine-vs-crude tradeoff
+        # is a presentation point, not hidden by leaving wells silently orphaned.
+        if nref >= 1 and nprod >= 1:
+            orphans = set(state.get("orphan_well_ids") or [])
+            for wl in wells:
+                if wl.get("type") == "production" and wl.get("id") in orphans:
+                    self._lay_pipeline_to_refinery(int(wl["x"]), int(wl["y"]), tiles, occ, w, h)
+                    break
+            # refine-when-poor / sell-crude-when-rich: throttle refinery throughput by cash
+            rate = 250.0 if t < REFINE_FULL_BELOW else REFINE_LEAN_RATE
+            for ti in tiles:
+                if ti.get("type") == "refinery":
+                    cur = ti.get("setpoint_rate_bbl_day")
+                    if cur is None or abs(float(cur) - rate) > 5.0:
+                        self.api.control_refinery(ti["id"], rate)
 
         self._explain(state, primary, cause, forecast)
         return None
