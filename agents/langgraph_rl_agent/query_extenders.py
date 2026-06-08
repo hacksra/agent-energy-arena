@@ -930,3 +930,179 @@ class WorldStateHeuristicExtender(SummaryExtender):
         )
 
         return "\n".join(lines)
+
+
+class AdaptiveStrategicExtender(SummaryExtender):
+    """Integrates Saeid's Adaptive Agent advice and Reza's weather/price forecasts.
+
+    Provides rolling financial trends, macro-priority guidance, and preemptive
+    weather/announcement analysis to the LLM planner.
+    """
+
+    def __init__(self, agent: Any):
+        self.agent = agent
+
+    def extend(self, state_view: dict[str, Any]) -> str | None:
+        day = int(state_view.get("day", 0))
+        treasury = float(state_view.get("treasury", 0.0))
+        pop = int(state_view.get("population", 0))
+        tiles = state_view.get("tiles") or []
+        wells = state_view.get("wells") or []
+
+        # Calculate counts
+        counts: dict[str, int] = {}
+        for t in tiles:
+            key = str(t.get("type", "?"))
+            counts[key] = counts.get(key, 0) + 1
+        for w in wells:
+            key = str(w.get("type", "?"))
+            counts[key] = counts.get(key, 0) + 1
+
+        # Calculate metrics using Saeid's formulas
+        n_commercial = counts.get("commercial", 0)
+        n_industrial = counts.get("industrial", 0)
+        n_refinery = counts.get("refinery", 0)
+
+        expected_peak_kw = pop * 0.333 * 1.5 + n_commercial * 50.0 + n_industrial * 300.0
+        expected_peak_kw += n_refinery * (250.0 * 200.0 / 24.0)
+        dispatchable_kw = counts.get("coal_plant", 0) * 1500.0 + counts.get("gas_peaker", 0) * 500.0
+        power_margin = dispatchable_kw / max(expected_peak_kw, 1.0)
+
+        cumulative_total = float(state_view.get("cumulative_total_served_kwh", 0.0))
+        cumulative_renewable = float(state_view.get("cumulative_renewable_served_kwh", 0.0))
+        renewable_share = cumulative_renewable / cumulative_total if cumulative_total > 0.0 else 0.0
+
+        # Cash floor calculations
+        active_events = state_view.get("active_events") or []
+        event_risk = bool(active_events)
+
+        # 1. Base Cash Floor
+        if day < 45:
+            base_cf = 45_000.0
+        elif day < 180:
+            base_cf = 85_000.0
+        else:
+            base_cf = 130_000.0
+        if event_risk:
+            base_cf += 35_000.0
+
+        # 2. Spend Floor with runway / trend safety
+        cash_trend = self.agent._cash_trend() if hasattr(self.agent, "_cash_trend") else 0.0
+        pop_trend = self.agent._pop_trend() if hasattr(self.agent, "_pop_trend") else 0.0
+
+        spend_floor = max(25000.0, base_cf)
+        daily_loss = max(0.0, -cash_trend)
+        spend_floor += daily_loss * 75.0  # 75 days runway
+
+        is_surplus_mode = (day >= 650 and cash_trend < 0.0) or (day >= 548 and cash_trend < -250.0)
+
+        if is_surplus_mode:
+            spend_floor += 75000.0
+
+        # Determine priority
+        balance_states = state_view.get("last_day_balance_state_by_hour") or []
+        balance_stress = any(s in {"brownout", "blackout"} for s in balance_states)
+        cash_risk = treasury < spend_floor
+
+        capacity = sum(int(t.get("housing_capacity", 0)) for t in tiles)
+        jobs = sum(int(t.get("jobs", 0)) for t in tiles)
+
+        capacity_goal = min(420, pop + 32)
+        jobs_goal = min(420, pop + 35)
+        housing_headroom = capacity - pop
+
+        if n_commercial < 6 or counts.get("house", 0) < 2 or counts.get("park", 0) < 2:
+            priority = "bootstrap"
+        elif balance_stress or power_margin < 1.12:
+            priority = "stabilize_power"
+        elif cash_risk:
+            priority = "rebuild_cash"
+        elif pop < 400 and jobs < jobs_goal and housing_headroom >= 16:
+            priority = "add_jobs"
+        elif pop < 400 and capacity < capacity_goal:
+            priority = "add_housing"
+        elif pop < 400 and jobs < jobs_goal:
+            priority = "add_jobs"
+        elif renewable_share < 0.58 and counts.get("solar_farm", 0) < 10:
+            priority = "raise_renewables"
+        else:
+            priority = "hold"
+
+        # Build output lines
+        lines = []
+        lines.append("🧠 ADAPTIVE STRATEGIC STATUS & GUIDELINES:")
+        lines.append(f"  - Rolling Trends: Cash Trend={cash_trend:+.1f} $/day, Population Trend={pop_trend:+.2f} residents/day")
+        lines.append(f"  - Safety Floor: Cash Floor=${base_cf:,.0f}, Dynamic Spend Floor=${spend_floor:,.0f}")
+
+        available_spending = max(0.0, treasury - spend_floor)
+        lines.append(f"  - Safe Spend Limit (Treasury minus Spend Floor): ${available_spending:,.0f}")
+
+        if cash_risk:
+            lines.append("  ⚠️ FINANCIAL RISK: Treasury is below the Dynamic Spend Floor! Minimize spending immediately.")
+
+        lines.append(f"  - Power Margin: {power_margin:.2f}x (Peak demand projection: {expected_peak_kw:.1f} kW vs dispatchable: {dispatchable_kw:.1f} kW)")
+        lines.append(f"  - Renewable served share: {renewable_share*100:.1f}% (target: 50% for standard, 58% for high credit)")
+
+        # Priority guidelines
+        priority_desc = {
+            "bootstrap": "Bootstrap civilian loop (build roads, houses, parks, and first solar farm + survey).",
+            "stabilize_power": "🚨 POWER DEFICIT/STRESS: Build gas peaker, wind turbine, solar farm, or battery storage immediately.",
+            "rebuild_cash": "💰 LOW TREASURY/RUNWAY: Do NOT build expensive items. Call step(days=7) to collect taxes and oil revenue.",
+            "add_housing": "🏠 GROW POPULATION: Build 2-3 houses adjacent to existing roads.",
+            "add_jobs": "💼 CREATE JOBS: Build commercial or industrial tiles near roads to match population growth.",
+            "raise_renewables": "☀️ GREEN ENERGY: Build solar farms or wind turbines to increase renewable served share.",
+            "hold": "✅ BALANCED: Keep stepping and scaling houses/renewables gradually."
+        }.get(priority, "Gradual expansion and optimization.")
+
+        lines.append(f"  - Recommended Macro Priority: **{priority.upper()}** ({priority_desc})")
+
+        # Weather & Announcements Preemptive analysis
+        forecast = state_view.get("forecast") or []
+        weather_alerts = []
+        carbon_alerts = []
+
+        for f in forecast[:7]: # Scan next 7 days
+            f_day = f.get("day", 0)
+            temp = f.get("temp_c", 20.0)
+            solar = f.get("solar_index", 1.0)
+            wind = f.get("wind_speed_mps", 4.0)
+            anns = f.get("announcements") or []
+
+            # Check temperature
+            if temp > 32.0:
+                weather_alerts.append(f"Day {f_day}: Heatwave forecast ({temp:.1f}°C). Civilian demand will surge! Ensure battery charge or gas/coal reserve is ready.")
+            elif temp < 8.0:
+                weather_alerts.append(f"Day {f_day}: Cold front forecast ({temp:.1f}°C). Civilian demand will increase.")
+
+            # Check solar
+            if solar < 0.3:
+                weather_alerts.append(f"Day {f_day}: Low solar index ({solar:.1f}). Solar farms will operate at low capacity.")
+
+            # Check wind
+            if wind < 3.0:
+                weather_alerts.append(f"Day {f_day}: Low wind speed ({wind:.1f} m/s). Wind turbines will produce minimal power.")
+            elif wind > 12.0:
+                weather_alerts.append(f"Day {f_day}: High wind speed ({wind:.1f} m/s). Wind turbines will generate at maximum capacity.")
+
+            # Check carbon tax announcements
+            for ann in anns:
+                ann_lower = ann.lower()
+                if any(x in ann_lower for x in ("carbon", "tax", "price", "co2")):
+                    carbon_alerts.append(f"Day {f_day} announcement: \"{ann}\"")
+
+        if weather_alerts:
+            lines.append("  ☀️ PREEMPTIVE WEATHER ALERTS:")
+            for wa in weather_alerts[:3]:  # Limit to top 3 alerts
+                lines.append(f"    - {wa}")
+
+        if carbon_alerts:
+            lines.append("  📋 CARBON / EMISSION TAX NOTICES:")
+            for ca in carbon_alerts[:3]:
+                lines.append(f"    - {ca}")
+
+        lines.append("  ⚠️ RULES FOR THIS TURN:")
+        lines.append("    - NEVER let treasury drop below $25,000. Keep a buffer at all times.")
+        lines.append("    - If a news notice indicates high carbon prices (> $30/ton), consider retiring (demolishing) a coal plant to save opex and carbon tax penalties, BUT only if you have sufficient solar + batteries or gas peakers to prevent brownouts.")
+        lines.append("    - To optimize your score, grow population toward 400 aggressively, build parks spaced 5x5 apart near houses to boost happiness, and ensure renewables serve at least 50% of energy.")
+
+        return "\n".join(lines)

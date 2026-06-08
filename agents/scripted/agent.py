@@ -697,36 +697,60 @@ class ScriptedAgent(BaseAgent):
         *,
         refinery_xy: tuple[int, int] | None = None,
     ) -> None:
-        """Build a 4-connected pipeline path from the well at (wx, wy) to the
-        nearest refinery. Path is L-shaped: walk x then y (or y then x —
-        whichever has the most existing pipeline overlap, deterministic
-        tiebreak: x-first). Endpoints are skipped (well + refinery occupy
-        them); pipelines must only be orthogonally adjacent, not on top of,
-        the producer/refinery — and `routing_units` only requires one
-        pipeline neighbour per facility for membership.
-
-        No-op if no refinery exists, or if `treasury` runs out mid-build
-        (insufficient_funds is the API-level signal; we stop on first
-        rejection of that kind)."""
+        """OVERRIDE: BFS-route a CONTIGUOUS pipeline from the well to the refinery,
+        going AROUND obstacles. The base ScriptedAgent lays a straight L-path and
+        just SKIPS occupied cells -> gaps -> the well never actually connects.
+        BFS fixes it."""
+        from collections import deque
         if refinery_xy is None:
-            refineries = [t for t in tiles if t["type"] == "refinery"]
+            refineries = [t for t in tiles if t.get("type") == "refinery"]
             if not refineries:
                 return
             refineries.sort(key=lambda t: abs(int(t["x"]) - wx) + abs(int(t["y"]) - wy))
             refinery_xy = (int(refineries[0]["x"]), int(refineries[0]["y"]))
         rx, ry = refinery_xy
+        pipes = {(int(t["x"]), int(t["y"])) for t in tiles if t.get("type") == "pipeline"}
 
-        path = _l_path((wx, wy), (rx, ry))
-        for px, py in path:
-            if (px, py) in occupied:
-                continue
-            if not _in_bounds(px, py, w, h):
-                continue
-            r = self.api.build("pipeline", px, py)
-            if r.get("ok"):
-                occupied.add((px, py))
-            elif r.get("error") == "insufficient_funds":
-                return
+        def inb(cx: int, cy: int) -> bool:
+            return 0 <= cx < w and 0 <= cy < h
+
+        def nbrs(cx: int, cy: int) -> list[tuple[int, int]]:
+            return [(cx + dx, cy + dy) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)) if inb(cx + dx, cy + dy)]
+
+        def passable(c: tuple[int, int]) -> bool:
+            return c not in occupied or c in pipes
+
+        goals = {c for c in nbrs(rx, ry) if passable(c)}
+        starts = [c for c in nbrs(wx, wy) if passable(c)]
+        if not goals or not starts:
+            return
+        prev = {}
+        q = deque()
+        for c in starts:
+            prev[c] = None
+            q.append(c)
+        found = None
+        while q:
+            c = q.popleft()
+            if c in goals:
+                found = c
+                break
+            for n in nbrs(*c):
+                if n not in prev and passable(n) and n != (wx, wy) and n != (rx, ry):
+                    prev[n] = c
+                    q.append(n)
+        if found is None:
+            return
+        cell = found
+        while cell is not None:
+            if cell not in pipes and cell not in occupied:
+                r = self.api.build("pipeline", cell[0], cell[1])
+                if isinstance(r, dict) and r.get("ok"):
+                    occupied.add(cell)
+                    pipes.add(cell)
+                elif isinstance(r, dict) and r.get("error") == "insufficient_funds":
+                    return
+            cell = prev[cell]
 
     def _drill_injection_same_reservoir(
         self,

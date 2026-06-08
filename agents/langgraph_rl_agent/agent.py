@@ -50,6 +50,7 @@ from agents.api_client import ApiClient
 from agents.base import BaseAgent
 from agents.langgraph_rl_agent.power_utils import get_predictive_world
 from agents.langgraph_rl_agent.query_extenders import (
+    AdaptiveStrategicExtender,
     PowerForecastExtender,
     TreasuryAdvisorExtender,
     WorldStateHeuristicExtender,
@@ -250,11 +251,19 @@ class LangGraphAgent(BaseAgent):
             ]
         self.validators = validators
 
+        # Saeid's Adaptive trend-tracking variables
+        self._last_day: int | None = None
+        self._last_treasury: float | None = None
+        self._last_population: int | None = None
+        self._cash_deltas: list[float] = []
+        self._pop_deltas: list[float] = []
+
         # Configure state summary query extenders
         protection_enabled = os.environ.get("POWER_BALANCE_PROTECTION", "true").lower() == "true"
         self.extenders = [
             WorldStateHeuristicExtender(api=self.api),
             TreasuryAdvisorExtender(),
+            AdaptiveStrategicExtender(agent=self),
             PowerForecastExtender(api=self.api, enabled=protection_enabled),
         ]
 
@@ -376,6 +385,12 @@ class LangGraphAgent(BaseAgent):
         """Reset, invoke the graph, then fetch /score for the CLI summary."""
         self.api.reset(seed=self._seed)
         self.surveyed_coords.clear()
+        # Reset trend tracking variables
+        self._last_day = None
+        self._last_treasury = None
+        self._last_population = None
+        self._cash_deltas = []
+        self._pop_deltas = []
         initial_state = self.api.state()
         if self.policy and hasattr(self.policy, "reset"):
             self.policy.reset()
@@ -413,9 +428,38 @@ class LangGraphAgent(BaseAgent):
 
     # -- Nodes -----------------------------------------------------------
 
+    def _remember(self, state: dict[str, Any]) -> None:
+        day = int(state.get("day", 0))
+        treasury = float(state.get("treasury", 0.0))
+        population = int(state.get("population", 0))
+        if self._last_day is not None and day > self._last_day:
+            days = max(1, day - self._last_day)
+            assert self._last_treasury is not None
+            assert self._last_population is not None
+            self._cash_deltas.append((treasury - self._last_treasury) / days)
+            self._pop_deltas.append((population - self._last_population) / days)
+            self._cash_deltas = self._cash_deltas[-16:]
+            self._pop_deltas = self._pop_deltas[-16:]
+        self._last_day = day
+        self._last_treasury = treasury
+        self._last_population = population
+
+    def _cash_trend(self) -> float:
+        if not self._cash_deltas:
+            return 0.0
+        window = self._cash_deltas[-8:]
+        return sum(window) / len(window)
+
+    def _pop_trend(self) -> float:
+        if not self._pop_deltas:
+            return 0.0
+        window = self._pop_deltas[-8:]
+        return sum(window) / len(window)
+
     def _observe(self, state: GraphState) -> GraphState:
         """Snapshot `/state` + `/forecast`. Resets per-turn rejection state."""
         obs = self.api.state()
+        self._remember(obs)
         forecast = _safe_forecast(self.api)
         day = int(obs.get("day", state.get("day", 0)))
         if os.environ.get("VERBOSE"):
@@ -1793,7 +1837,9 @@ class LangGraphAgent(BaseAgent):
                     pw_setpoint = pw.get("setpoint_rate_bbl_day", 0.0)
                     pw_yesterday = pw.get("yesterday_rate_bbl_day", 0.0)
 
-                    target_rate = 200.0
+                    # Lean setpoint management to save power when well rate is k_eff-limited
+                    cur_rate = float(pw.get("current_rate_bbl_day", pw.get("yesterday_rate_bbl_day") or 0.0))
+                    target_rate = min(200.0, max(64.0, cur_rate * 1.25))
 
                     if abs(pw_setpoint - target_rate) > 0.1:
                         if os.environ.get("VERBOSE"):
@@ -1880,6 +1926,14 @@ class LangGraphAgent(BaseAgent):
                     # 1 bbl/day throughput = 200 kWh/day = 8.33 kW continuous
                     target_refinery_rate = max(0.0, avail_kw * 24.0 / 200.0)
                     target_refinery_rate = min(250.0, target_refinery_rate)
+
+                    # Refine-when-poor / sell-crude-when-rich throttle:
+                    # If treasury is healthy, throttle refinery rate to a lean level (e.g., 35.0 bbl/day)
+                    # to prevent the power grid from relying heavily on coal/gas, protecting the renewable share score.
+                    # If treasury is low, run refinery up to full capacity to maximize cash and prevent insolvency.
+                    treasury = float(state_now.get("treasury", 0.0))
+                    if treasury >= 80000.0:
+                        target_refinery_rate = min(35.0, target_refinery_rate)
 
                 for r in refineries:
                     r_id = r.get("id")
