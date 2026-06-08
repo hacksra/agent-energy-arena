@@ -15,25 +15,25 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = "/home/rn2038/Projects/EAGE2026/repos/agent-energy-arena"
 PY = "/home/rn2038/anaconda3/envs/eage2026/bin/python"
-SCENARIOS = ["scenarios.baseline", "scenarios.economy_stress", "scenarios.grid_stress",
-             "scenarios.covid", "scenarios.hormuz", "scenarios.ukraine"]
-DAYS, SEED, WORKERS = 730, 42, 16
-LAMBDA, GENERATIONS = 12, 4
+SCENARIOS = ["scenarios.baseline", "scenarios.hormuz", "scenarios.netzero_mandate"]
+SEEDS = [42, 1, 7, 99, 13]            # multi-seed: working + failing → cross-seed robustness
+DAYS, WORKERS = 730, 16
+LAMBDA, GENERATIONS = 8, 3
 
 # (value, lo, hi, kind) — start = cfg19 (the random-search incumbent we want to beat)
 PARAMS = {
-    "AEA_RESERVE":           (126114, 60000, 200000, "f"),
-    "AEA_POP_SOFT_CAP":      (144,    120,   240,    "i"),
-    "AEA_TARGET_PRODUCERS":  (9,      4,     10,     "i"),
+    "AEA_RESERVE":           (132280, 50000, 200000, "f"),
+    "AEA_POP_SOFT_CAP":      (165,    120,   240,    "i"),
+    "AEA_TARGET_PRODUCERS":  (10,     4,     12,     "i"),
     "AEA_RES_CAP":           (3,      1,     3,      "i"),
-    "AEA_SURVEY_CASH":       (155652, 60000, 160000, "f"),
-    "AEA_HAPPY_TARGET":      (1.117,  1.05,  1.20,   "ff"),
-    "AEA_MAX_SOLAR":         (4,      2,     6,      "i"),
-    "AEA_JOBS_HEADROOM":     (7,      2,     14,     "i"),
+    "AEA_SURVEY_CASH":       (160000, 60000, 200000, "f"),
+    "AEA_HAPPY_TARGET":      (1.165,  1.05,  1.20,   "ff"),
+    "AEA_MAX_SOLAR":         (4,      2,     8,      "i"),
+    "AEA_JOBS_HEADROOM":     (9,      2,     14,     "i"),
     "AEA_HOUSING_HEADROOM":  (7,      6,     20,     "i"),
-    "AEA_PROD_SETPOINT":     (75,     60,    130,    "f"),
-    "AEA_REFINERY_MIN_CASH": (138148, 120000, 200000, "f"),
-    "AEA_DRILL_MIN_CASH":    (61802,  50000, 110000, "f"),
+    "AEA_PROD_SETPOINT":     (64,     50,    130,    "f"),
+    "AEA_REFINERY_MIN_CASH": (136534, 100000, 200000, "f"),
+    "AEA_DRILL_MIN_CASH":    (65842,  50000, 130000, "f"),
 }
 
 import random as _r
@@ -60,10 +60,10 @@ def perturb(center, sigma_frac):
     return child
 
 
-def run_eval(cfg_env, scen):
+def run_eval(cfg_env, scen, seed):
     env = dict(os.environ); env.update(cfg_env)
     try:
-        out = subprocess.run([PY, "evaluate.py", "--agent", "submit.agent", "--seed", str(SEED),
+        out = subprocess.run([PY, "evaluate.py", "--agent", "submit.agent", "--seed", str(seed),
                               "--scenario", scen, "--days", str(DAYS)],
                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
         for line in out.stdout.splitlines():
@@ -77,8 +77,9 @@ def run_eval(cfg_env, scen):
 
 def score_cfg(center):
     cfg_env = {k: fmt(k, v) for k, v in center.items()}
+    tasks = [(sc, sd) for sc in SCENARIOS for sd in SEEDS]
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-        vals = list(ex.map(lambda sc: run_eval(cfg_env, sc), SCENARIOS))
+        vals = list(ex.map(lambda t: run_eval(cfg_env, t[0], t[1]), tasks))
     vals = [v for v in vals if v is not None]
     return (sum(vals) / len(vals) if vals else 0.0), cfg_env
 
