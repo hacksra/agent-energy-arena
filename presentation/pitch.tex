@@ -17,6 +17,7 @@
 \definecolor{cInk}{HTML}{1A2230}
 \definecolor{cMut}{HTML}{5B6B7C}
 \definecolor{cAcc}{HTML}{0072B2}
+\definecolor{cES}{HTML}{7B2CBF}
 
 \usetheme{default}
 \setbeamertemplate{navigation symbols}{}
@@ -26,7 +27,7 @@
 \setbeamertemplate{frametitle}{\vskip5pt\insertframetitle\vskip-3pt\textcolor{cAcc}{\rule{\textwidth}{1.1pt}}}
 \setbeamertemplate{footline}{%
   \hbox to\paperwidth{\hspace*{0.4cm}\textcolor{cMut}{\scriptsize EAGE 2026 : Energy-AI Nexus}\hfill
-  \textcolor{cMut}{\scriptsize \insertframenumber\,/\,17}\hspace*{0.4cm}}\vskip2pt}
+  \textcolor{cMut}{\scriptsize \insertframenumber\,/\,16}\hspace*{0.4cm}}\vskip2pt}
 
 \newcommand{\hl}[1]{\textcolor{cAcc}{\textbf{#1}}}
 \newcommand{\dotsep}{\,\textcolor{cMut}{\textbullet}\,}
@@ -61,39 +62,36 @@
   \textcolor{cMut}{Our job: an AI that wins it, and that we can explain.}
 \end{frame}
 
-% 3. APPROACH (ES defined, easier)
+% 3. APPROACH (colour-coded cards, ES defined)
 \begin{frame}{Our approach: \emph{four ``brains'', one operator}}
-  \footnotesize
-  \textbf{One loop:} read the world (incl. event \textcolor{cRL}{news}) $\rightarrow$ a \textbf{brain} picks a \emph{strategy}
-  $\rightarrow$ deterministic ``hands'' place the tiles $\rightarrow$ act, and \textbf{log why}. We swap only the brain:
-  \smallskip
-  \begin{columns}[T]
-    \column{0.5\textwidth}
-      \begin{itemize}\setlength\itemsep{3pt}
-        \item[\textcolor{cDet}{$\bullet$}] \textbf{Greedy-MPC heuristic} \textit{(our submission)}: a hand-coded priority ladder.
-        \item[\textcolor{cLLM}{$\bullet$}] \textbf{News-aware LLM} (qwen2.5): reads the crisis text, reasons.
-      \end{itemize}
-    \column{0.5\textwidth}
-      \begin{itemize}\setlength\itemsep{3pt}
-        \item[\textcolor{cRL}{$\bullet$}] \textbf{Deep RL (PPO)}: a policy network \emph{trained} to play.
-        \item[\textcolor{cAcc}{$\bullet$}] \textbf{Evolution Strategy (ES)}: a simple \emph{learning optimiser} (RL-family, no gradients) that \textbf{tunes the heuristic's 12 knobs} (\texttt{optimize\_es.py}).
-      \end{itemize}
-  \end{columns}
-  \vskip0mm
-  \begin{center}
-  \begin{tikzpicture}[font=\scriptsize,
-    box/.style={rounded corners,draw=black!55,thick,align=center,minimum height=0.7cm,inner sep=3pt},
-    arr/.style={-{Latex[length=2.2mm]},thick,draw=cMut}]
-    \node[box,fill=black!5] (obs) at (0,0) {\textbf{Observe}\\ state \dotsep forecast \dotsep \textcolor{cRL}{NEWS}};
-    \node[box,fill=cLLM!12] (brain) at (3.3,0) {\textbf{BRAIN}\\ pick a strategy};
-    \node[box,fill=cRL!12] (hands) at (6.6,0) {\textbf{Hands}\\ place tiles};
-    \node[box,fill=cDet!12] (world) at (9.9,0) {\textbf{World}\\ step};
-    \node[box,fill=yellow!25] (ex) at (5.0,-1.35) {\textbf{Explainer}: action \dotsep cause \dotsep forecast};
-    \draw[arr](obs)--(brain);\draw[arr](brain)--(hands);\draw[arr](hands)--(world);
-    \draw[arr](world.south) to[out=270,in=0] (obs.south);
-    \draw[arr,dashed](brain.south)--(ex.north);
+  \centering\footnotesize
+  \textbf{One loop:} read the world (incl. event \textcolor{cRL}{NEWS}) $\rightarrow$ a \textbf{brain} picks the strategy
+  $\rightarrow$ deterministic ``hands'' place the tiles $\rightarrow$ act, and \textbf{log why}. \emph{We swap only the brain:}
+  \vskip3mm
+  \begin{tikzpicture}[font=\scriptsize, every node/.style={rounded corners,line width=1.3pt,align=center,text width=2.5cm,minimum height=2.0cm,inner sep=4pt}]
+    \node[draw=cDet,fill=cDet!8] (a) at (0,0)
+      {\textbf{\textcolor{cDet}{Greedy-MPC}}\\[2pt]\scriptsize hand-coded\\ priority ladder\\[2pt](deterministic)};
+    \node[draw=cLLM,fill=cLLM!8] (b) at (3.25,0)
+      {\textbf{\textcolor{cLLM}{News-aware LLM}}\\[2pt]\scriptsize qwen2.5\\ reads the crisis\\ text, reasons};
+    \node[draw=cRL,fill=cRL!8] (c) at (6.5,0)
+      {\textbf{\textcolor{cRL}{Deep RL (PPO)}}\\[2pt]\scriptsize a policy network\\ \emph{trained} to play\\ (1.4M steps)};
+    \node[draw=cES,fill=cES!8] (d) at (9.75,0)
+      {\textbf{\textcolor{cES}{Evolution Strategy}}\\[2pt]\scriptsize learning optimiser\\ (RL-family); \emph{tunes}\\ the 12 knobs};
+    \node[draw=none,fill=none,text width=2.5cm,minimum height=0pt,font=\bfseries\tiny,text=cDet] at ([yshift=4mm]a.north) {OUR SUBMISSION};
   \end{tikzpicture}
-  \end{center}
+  \vskip4mm
+  {\scriptsize\textcolor{cMut}{Same macro vocabulary + tile-placement for all four $\Rightarrow$ RL/LLM are drop-in swaps, not rewrites. Every decision is logged by the \textbf{Explainer}: \emph{action $\cdot$ cause $\cdot$ forecast}.}}
+  \vskip2mm
+  \begin{tikzpicture}[font=\scriptsize,
+    box/.style={rounded corners,draw=black!50,thick,align=center,minimum height=0.62cm,inner sep=3pt},
+    arr/.style={-{Latex[length=2.2mm]},thick,draw=cMut}]
+    \node[box,fill=black!5] (obs) {\textbf{Observe}};
+    \node[box,fill=cLLM!12,right=0.9cm of obs] (brain) {\textbf{BRAIN} (swap)};
+    \node[box,fill=cRL!12,right=0.9cm of brain] (hands) {\textbf{Hands}};
+    \node[box,fill=cDet!12,right=0.9cm of hands] (world) {\textbf{World}};
+    \draw[arr](obs)--(brain);\draw[arr](brain)--node[above]{macro}(hands);\draw[arr](hands)--node[above]{act}(world);
+    \draw[arr](world.south) to[out=-40,in=-140] node[below]{observe} (obs.south);
+  \end{tikzpicture}
 \end{frame}
 
 % 4. GRID FILMSTRIP
@@ -107,9 +105,8 @@
 
 % 5. BENCHMARK
 \begin{frame}{Result 1: we beat the benchmark, on \emph{every} scenario}
-  \begin{center}\includegraphics[height=0.74\textheight]{pitch_comparison}\end{center}
-  \vskip0.5mm
-  {\footnotesize Grey = the judges' scripted benchmark. \textbf{All four brains clear it everywhere}; deterministic and news-LLM lead ($\approx$68), PPO close (65). The \textbf{ES optimiser} produced the heuristic's tuned knobs.}
+  \begin{center}\includegraphics[height=0.7\textheight]{pitch_comparison}\end{center}
+  {\footnotesize Grey = the judges' scripted benchmark. \textbf{All four brains clear it everywhere} (det \& LLM $\approx$68, PPO 65).}
 \end{frame}
 
 % 6. ENGINEERED vs LEARNED + RL CURVE
@@ -179,34 +176,19 @@
 
 % 11. CCS + SOCIAL ACCEPTANCE
 \begin{frame}{World contribution: CCS $\times$ seismicity $\times$ \emph{social acceptance}}
-  \begin{center}\includegraphics[height=0.7\textheight]{pitch_ccs}\end{center}
-  \vskip-1mm
-  {\footnotesize We added \hl{social licence to operate (public acceptance)} as a first-class constraint (McGarr, Theis, 45Q). Pace it $\rightarrow$ 156 t stored, credits flow; over-inject $\rightarrow$ 3 quakes $\rightarrow$ \textbf{public trust collapses $\rightarrow$ permit revoked.}
-  \hfill\textcolor{cMut}{\scriptsize\textit{``I, DECLARE, BANKRUPTCY!''} : M. Scott}}
+  \begin{center}\includegraphics[height=0.6\textheight]{pitch_ccs}\end{center}
+  {\footnotesize \hl{Social licence} gates it: pace it, credits flow; over-inject $\rightarrow$ 3 quakes $\rightarrow$ \textbf{permit revoked}.\hfill\textcolor{cMut}{\scriptsize\itshape ``I, DECLARE, BANKRUPTCY!'' : M. Scott}\\
+  \textcolor{cMut}{\scriptsize Studied: McGarr \& Theis bounds, US 45Q credit; the \textbf{Groningen} gas field + \textbf{In Salah} CCS.}}
 \end{frame}
 
 % 12. GEOTHERMAL + SOCIAL ACCEPTANCE
 \begin{frame}{World contribution: geothermal (EGS), clean firm power if managed}
-  \begin{center}\includegraphics[height=0.7\textheight]{pitch_geo}\end{center}
-  \vskip-1mm
-  {\footnotesize Same \hl{social-acceptance} physics: closed-loop runs for life (\textbf{8{,}772 t CO$_2$ avoided});
-  over-stimulation drives a Pohang-2017 swarm $\rightarrow$ trust collapses $\rightarrow$ \textbf{permit revoked $\rightarrow$ plant killed} (3{,}298 t).}
+  \begin{center}\includegraphics[height=0.62\textheight]{pitch_geo}\end{center}
+  {\footnotesize Same \hl{social-acceptance} physics: closed-loop runs for life (\textbf{8{,}772 t CO$_2$ avoided}); over-stimulation $\rightarrow$ swarm $\rightarrow$ \textbf{permit revoked $\rightarrow$ killed} (3{,}298 t).\\
+  \textcolor{cMut}{\scriptsize Studied: the \textbf{Basel 2006} \& \textbf{Pohang 2017} (Mw 5.5) EGS projects, both shut down by induced quakes.}}
 \end{frame}
 
-% 13. WHAT WE LEARNED
-\begin{frame}{What we learned by \emph{playing} the game}
-  \footnotesize
-  \begin{itemize}\setlength\itemsep{4pt}
-    \item \textbf{Oil is permeability-limited}, not setpoint-limited: $\sim$25 to 50 bbl/day, not the ``200''. \emph{Drill dense, high-perm cores.}
-    \item \textbf{The real killer is the WORKFORCE}, not geology: production collapses around day 364 from a staffing shortfall, with $\sim$80\% of the oil still in the ground.
-    \item \hl{Refining is a CARBON TRAP}: it adds $+91\%$ revenue but is power-hungry, which crashes the renewable-share score. \emph{Sell crude, stay green} (an energy-transition parable).
-    \item \textbf{Treasury saturates} (a \texttt{tanh} past \$300k); the genuinely hard axes are \textbf{population} and \textbf{renewables}.
-    \item \textbf{Firm dispatchable $\geq \sim$1$\times$ peak or death-spiral}: renewables + battery alone gave 3{,}898 blackout-hours.
-    \item The \texttt{/state} carbon price is a \textbf{stale snapshot}; the \emph{live} price must be derived from cost\,/\,emissions.
-  \end{itemize}
-\end{frame}
-
-% 14. EXPLAINER + DEMO
+% EXPLAINER + DEMO
 \begin{frame}{Explainable by construction: \emph{live demo}}
   \centering
   {\footnotesize Every decision is logged as \hl{action \dotsep cause \dotsep forecast}, a glass-box operator a regulator could audit:}\\[2mm]
@@ -226,13 +208,12 @@
 \end{frame}
 
 % 15. TAKEAWAYS (4 bold findings)
-\begin{frame}{Takeaways: four findings}
+\begin{frame}{Takeaways: three findings}
   \large
-  \begin{enumerate}\setlength\itemsep{7pt}
+  \begin{enumerate}\setlength\itemsep{12pt}
     \item[\textcolor{cDet}{\textbf{1.}}] \textbf{Every AI paradigm beats the benchmark, but well-engineered heuristics win} on a known objective. Domain knowledge $>$ raw RL/LLM.
     \item[\textcolor{cRL}{\textbf{2.}}] \textbf{RL generalises to novel stress; the LLM anticipates news-driven crises.} Each adds value exactly where the heuristic cannot.
-    \item[\textcolor{cLLM}{\textbf{3.}}] \textbf{Refining is a carbon trap}: the sim teaches that fossil value-add is penalised under a carbon-weighted goal, an energy-transition lesson.
-    \item[\textcolor{cAcc}{\textbf{4.}}] \textbf{We modelled SOCIAL ACCEPTANCE} (social licence) for CCS + geothermal: the human/political limit on energy projects, not only the physics.
+    \item[\textcolor{cAcc}{\textbf{3.}}] \textbf{We modelled SOCIAL ACCEPTANCE} (social licence) for CCS + geothermal: the human/political limit on energy projects, not only the physics.
   \end{enumerate}
 \end{frame}
 
@@ -246,8 +227,6 @@
     \item \textbf{Cross-reservoir drain vs single-reservoir credit}: production drains the whole 3$\times$3$\times$3 cube but credits only the centre voxel's reservoir, so per-reservoir depletion is self-contradictory.
     \item \textbf{Survey size default 8 vs documented 4}: an omitted size costs \$60k, not the documented \$15k (cost is quadratic). \emph{Fixed in our agent path.}
   \end{itemize}
-  \smallskip
-  \textcolor{cMut}{Engine is otherwise solid: 0 high-severity issues, 8 suspicions refuted, 12 doc-vs-code mismatches noted.}
 \end{frame}
 
 % 17. THANK YOU + LOGOS
