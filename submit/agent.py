@@ -386,12 +386,17 @@ class Agent(ScriptedAgent):
         # DISCOVERY: no untapped revealed reservoir → broad sweep a new anchor.
         # Gate: find the FIRST reservoir, then pause exploration until the refinery
         # is up (the +91% engine pays for the rest), then resume finding the others.
-        if self._disc < len(DISC_ANCHORS) and self._latest_treasury() > self.p_survey_cash \
-                and (not self._tapped or nref >= 1):
-            ax, ay = DISC_ANCHORS[self._disc]
-            self._disc += 1
-            self.api.survey(ax, ay, SURVEY_SIZE)
-            return (f"discover-survey ({ax},{ay})", f"sweep for reservoirs ({len(byres)} found, {len(self._tapped)} tapped)", "find all the oil")
+        if self._disc < len(DISC_ANCHORS) and (not self._tapped or nref >= 1):
+            # Finding the FIRST reservoir is existential (no oil → insolvent). Reservoir
+            # locations vary by SEED, so when nothing is tapped yet keep sweeping the
+            # anchors down to a LOW cash floor (don't stop at the rich-bank gate, which
+            # made the agent give up after 2 surveys + miss oil on non-seed-42 seeds).
+            cash_floor = 40_000.0 if not self._tapped else self.p_survey_cash
+            if self._latest_treasury() > cash_floor:
+                ax, ay = DISC_ANCHORS[self._disc]
+                self._disc += 1
+                self.api.survey(ax, ay, SURVEY_SIZE)
+                return (f"discover-survey ({ax},{ay})", f"sweep for reservoirs ({len(byres)} found, {len(self._tapped)} tapped)", "find all the oil")
         return None
 
     def _latest_treasury(self) -> float:
