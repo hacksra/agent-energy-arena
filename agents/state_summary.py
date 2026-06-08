@@ -27,6 +27,7 @@ Compression strategy:
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from typing import Any
 
@@ -44,7 +45,21 @@ def summarize_state(
     `obs` is the parsed `/state` payload. `forecast` is the parsed
     `/forecast` payload (a list of next-hour records); pass None to
     skip the forecast block.
+
+    The optional `LLM_CONTEXT_MASK` environment variable (set by the
+    RL gym environment during PPO/LSTM-PPO training) is a comma-separated
+    list of 0/1 bits that suppress specific sections:
+      bit 0 = events, bit 1 = forecast, bit 2 = wells detail.
+    Defaults to all-1 (full context) when the variable is absent.
     """
+    # Parse the context mask set by the RL policy (PPO / LSTM-PPO)
+    try:
+        mask = [int(x) for x in os.environ.get("LLM_CONTEXT_MASK", "1,1,1").split(",")]
+        if len(mask) < 3:
+            mask = [1, 1, 1]
+    except Exception:
+        mask = [1, 1, 1]
+
     lines: list[str] = []
     cfg = obs.get("config", {})
     lines.append(
@@ -98,26 +113,29 @@ def summarize_state(
     # 3D Chebyshev distance > 1 from the producer's (x, y, target_z).
     wells = obs.get("wells") or []
     if wells:
-        lines.append(f"WELLS ({len(wells)}):")
-        for w in wells[:MAX_WELL_ROWS]:
-            is_prod = w.get("type") == "production"
-            cum = w.get("cumulative_produced_bbl", w.get("cumulative_injected_bbl", 0))
-            row = (
-                f"  id={w.get('id')} type={w.get('type')} "
-                f"@({w.get('x')},{w.get('y')},z={w.get('target_z')}) "
-                f"R{w.get('reservoir_id', '?')} "
-                f"setpoint={_round(w.get('setpoint_rate_bbl_day', 0), 1)} "
-                f"y_rate={_round(w.get('yesterday_rate_bbl_day', 0), 1)} "
-                f"cum_bbl={_round(cum, 0)}"
-            )
-            if is_prod:
-                row += (
-                    f" y_inj_rate={_round(w.get('yesterday_inj_rate_bbl_day', 0), 1)}"
-                    f" boost={_round(w.get('pressure_boost', 0), 3)}"
+        if mask[2]:
+            lines.append(f"WELLS ({len(wells)}):")
+            for w in wells[:MAX_WELL_ROWS]:
+                is_prod = w.get("type") == "production"
+                cum = w.get("cumulative_produced_bbl", w.get("cumulative_injected_bbl", 0))
+                row = (
+                    f"  id={w.get('id')} type={w.get('type')} "
+                    f"@({w.get('x')},{w.get('y')},z={w.get('target_z')}) "
+                    f"R{w.get('reservoir_id', '?')} "
+                    f"setpoint={_round(w.get('setpoint_rate_bbl_day', 0), 1)} "
+                    f"y_rate={_round(w.get('yesterday_rate_bbl_day', 0), 1)} "
+                    f"cum_bbl={_round(cum, 0)}"
                 )
-            lines.append(row)
-        if len(wells) > MAX_WELL_ROWS:
-            lines.append(f"  ...{len(wells) - MAX_WELL_ROWS} more wells")
+                if is_prod:
+                    row += (
+                        f" y_inj_rate={_round(w.get('yesterday_inj_rate_bbl_day', 0), 1)}"
+                        f" boost={_round(w.get('pressure_boost', 0), 3)}"
+                    )
+                lines.append(row)
+            if len(wells) > MAX_WELL_ROWS:
+                lines.append(f"  ...{len(wells) - MAX_WELL_ROWS} more wells")
+        else:
+            lines.append(f"Wells: {len(wells)} drilled")
 
     # --- Pipeline networks + orphans -------------------------------------
     # Crude routes ONLY through 4-connected pipeline components. Orphan
@@ -210,7 +228,7 @@ def summarize_state(
 
     # --- Events ---------------------------------------------------------
     active = obs.get("active_events") or []
-    if active:
+    if active and mask[0]:
         lines.append(
             "ACTIVE_EVENTS: "
             + "; ".join(
@@ -219,7 +237,7 @@ def summarize_state(
             )
         )
     historical = obs.get("historical_events") or []
-    if historical:
+    if historical and mask[0]:
         recent = historical[-MAX_HISTORICAL_EVENTS:]
         lines.append(
             f"recent_events({len(historical)} total): "
@@ -227,7 +245,7 @@ def summarize_state(
         )
 
     # --- Forecast block -------------------------------------------------
-    if forecast:
+    if forecast and mask[1]:
         lines.append(f"FORECAST next {len(forecast)}h (h_offset solar wind_mps demand σ):")
         for f in forecast:
             lines.append(

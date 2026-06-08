@@ -25,6 +25,12 @@ llm = [
     "langgraph>=1.0",
     "langchain-nvidia-ai-endpoints>=0.3",
 ]
+rl = [
+    "gymnasium>=0.29.1",
+    "stable-baselines3[extra]>=2.2.0",
+    "sb3-contrib>=2.2.0",
+    "pandas>=2.0.0",
+]
 
 [tool.setuptools.packages.find]
 include = ["world*", "agents*", "scenarios*"]
