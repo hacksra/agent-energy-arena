@@ -52,7 +52,7 @@ STRATEGY_INTERVAL_DAYS: int = 21   # call more often (was 45) so the LLM steers 
 # Ollama defaults. Overridable via env so the graceful-fallback test can
 # point us at a dead endpoint (OLLAMA_BASE_URL=http://127.0.0.1:1) and
 # confirm we still finish the game on the pure deterministic core.
-DEFAULT_OLLAMA_MODEL: str = "qwen2.5:7b"
+DEFAULT_OLLAMA_MODEL: str = "qwen2.5:14b"   # bigger model, fits the 24GB judge GPU (RTX Pro 5000)
 DEFAULT_OLLAMA_BASE_URL: str = "http://localhost:11434"
 
 # Keep the call short: a small JSON object needs very few output tokens,

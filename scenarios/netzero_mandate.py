@@ -19,9 +19,9 @@ class NetZeroMandate(_schedule.ScheduledShock):
     PHASES = [
         (0,   {"crude": 40, "refined": 90, "coal": 12, "gas": 30, "carbon": 25}),
         (120, {"crude": 40, "refined": 90, "coal": 12, "gas": 30, "carbon": 40}),    # pledge
-        (300, {"crude": 40, "refined": 90, "coal": 13, "gas": 31, "carbon": 90}),    # carbon-tax ramp
-        (500, {"crude": 40, "refined": 90, "coal": 14, "gas": 32, "carbon": 150}),   # deep decarbonisation
-        (700, {"crude": 40, "refined": 90, "coal": 15, "gas": 33, "carbon": 200}),   # net-zero shadow price
+        (300, {"crude": 40, "refined": 90, "coal": 13, "gas": 31, "carbon": 75}),    # carbon-tax ramp (EU-ETS level)
+        (500, {"crude": 40, "refined": 90, "coal": 14, "gas": 32, "carbon": 110}),   # deep decarbonisation
+        (700, {"crude": 40, "refined": 90, "coal": 15, "gas": 33, "carbon": 130}),   # ~2040 net-zero carbon price
     ]
     EVENTS = [
         (120, "netzero_pledge", "national net-zero-2050 pledge; carbon tax begins"),
