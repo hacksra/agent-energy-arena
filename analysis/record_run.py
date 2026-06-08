@@ -30,10 +30,11 @@ def main() -> None:
     ap.add_argument("--scenario", default="scenarios.baseline")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--days", type=int, default=730)
+    ap.add_argument("--name", default="explain", help="run-id prefix (e.g. DEMO-netzero)")
     args = ap.parse_args()
 
     agent_cls = importlib.import_module(args.agent).Agent
-    world = World(runs_root="runs", run_prefix="explain", seed_starter_grid=True)
+    world = World(runs_root="runs", run_prefix=args.name, seed_starter_grid=True)
     api = ApiClient(transport=TestClient(create_app(world=world)))
     # attach the scenario BEFORE reset so it lands in the recorder's metadata.json
     api.attach_scenario(args.scenario)
