@@ -76,8 +76,10 @@ Key facts we reverse-engineered from `world/` (all verified in code, not docs):
   unprofitable; a small city is the realistic outcome.
 - **LLM ties on already-tuned scenarios** — the core is near-optimal + score saturates;
   the LLM's win is anticipation + reliability + explainability, not raw score everywhere.
-- **UI**: the LLM explainer/narration exports to files (`analysis/figures/llm_narration_*.md`)
-  but is **not wired into the web UI**, and remote saved-run loading isn't built (deferred).
+- **UI explainer + remote run loading — RESOLVED (was a limitation):** `/ui/explain.html`
+  now shows the agent's **action·cause·forecast for every decision** (Live tab, polls
+  `/agent/rationale`) and **replays runs straight off the server** (`/runs` + `/runs/{id}/…`,
+  Load-run tab) — no copying run folders from the remote box. See §6.
 
 ## 6. How to run (commands)
 ```bash
@@ -85,5 +87,11 @@ conda run -n eage2026 python evaluate.py --agent submit.agent --seed 42 --scenar
 conda run -n eage2026 python evaluate.py --agent submit_llm.agent --seed 42 --scenario scenarios.carbon_cliff --days 730   # needs Ollama + qwen2.5:14b
 conda run -n eage2026 python analysis/plot_dashboard.py submit.agent scenarios.netzero_mandate 730
 conda run -n eage2026 python optimize_es.py        # the ES param optimiser
+# --- UI + explainer ---
+make serve                                          # UI server at :8000 (uvicorn, no docker)
+#   → http://localhost:8000               main UI (Agent Play: attach submit / submit_llm, then step)
+#   → http://localhost:8000/ui/explain.html   Explainer: Live decision log + 'Load run' (server-side runs)
+conda run -n eage2026 python analysis/record_run.py --agent submit.agent --scenario scenarios.netzero_mandate --seed 42 --days 730
+#   ^ records a run WITH rationale.jsonl so the Explainer 'Load run' tab shows the full why
 ```
 See `PRESENTATION_NOTES.md` for the verified facts + per-scenario numbers.
