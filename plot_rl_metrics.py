@@ -5,21 +5,23 @@ training. The learning signal is `ep_rew_mean` on `rollout_end` events — the
 mean episode reward, which equals the final game score because the per-step
 reward telescopes (`reward = compute_score(...) - prev_score`).
 
+A version's file usually holds **several runs** (multiple `run_id`s): a later
+run resumes from an earlier run's best model, so the runs form one training
+*chain*. PPO resets its timestep counter and wall-clock to 0 each run, so we
+**stitch** the runs end-to-end (ordered by `started_at`), offsetting both
+axes — the resumed run continues the previous one's timeline. The result is
+**one continuous line per version** (v4, v5, v6).
+
 Cleaning (removes the duplicate numbers):
   1. keep only `event == "rollout_end"` rows with a non-null `ep_rew_mean`
      (drops `train_update` / `training_start` rows and the early `null`s);
-  2. if a file holds several training runs (multiple `run_id`s — restarts that
-     reset `timesteps` to 0), keep the **longest** one (the primary run); the
-     others are reported and skipped, so `timesteps` never duplicates;
+  2. stitch the version's runs into one chronological timeline (no restarts);
   3. collapse **consecutive identical** `ep_rew_mean` values — the rolling
-     mean repeats between rollouts when no new episode finished, which is the
-     bulk of the duplicate numbers.
-
-Outputs a PNG (score vs timesteps and vs wall-clock minutes) and a tidy CSV.
+     mean repeats between rollouts when no new episode finished.
 
 Usage:
   python plot_rl_metrics.py                  # v4,v5,v6 -> rl_training.png + rl_training.csv
-  python plot_rl_metrics.py --all-runs       # keep every run, one line each
+  python plot_rl_metrics.py --all-runs       # do NOT stitch; one line per run_id
   python plot_rl_metrics.py --no-dedupe      # keep repeated ep_rew_mean values
   python plot_rl_metrics.py --smooth 5       # add a rolling-mean overlay
   python plot_rl_metrics.py --out figs/rl    # custom output stem
@@ -57,9 +59,10 @@ def _metrics_path(version: str) -> Path | None:
     return candidates[0] if candidates else None
 
 
-def _load_rollouts(path: Path) -> list[dict[str, object]]:
-    """Parse the jsonl and return rollout_end rows with a usable reward."""
-    rows: list[dict[str, object]] = []
+def _load_rows(path: Path) -> tuple[list[dict[str, object]], dict[str, str]]:
+    """Return (rollout_end rows with a usable reward, {run_id: started_at})."""
+    rollouts: list[dict[str, object]] = []
+    starts: dict[str, str] = {}
     with path.open(encoding="utf-8") as handle:
         for line in handle:
             line = line.strip()
@@ -69,22 +72,21 @@ def _load_rollouts(path: Path) -> list[dict[str, object]]:
                 entry = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if entry.get("event") != "rollout_end":
-                continue
-            reward = entry.get("ep_rew_mean")
-            if reward is None:
-                continue
-            rows.append(entry)
-    return rows
+            event = entry.get("event")
+            if event == "training_start":
+                starts[str(entry.get("run_id", "?"))] = str(entry.get("started_at", ""))
+            elif event == "rollout_end" and entry.get("ep_rew_mean") is not None:
+                rollouts.append(entry)
+    return rollouts, starts
 
 
-def _to_series(version: str, rows: list[dict[str, object]]) -> list[Series]:
+def _to_runs(version: str, rows: list[dict[str, object]]) -> dict[str, Series]:
     """Group rollout rows by run_id into per-run series with cumulative minutes."""
     by_run: dict[str, list[dict[str, object]]] = {}
     for row in rows:
         by_run.setdefault(str(row.get("run_id", "?")), []).append(row)
 
-    series: list[Series] = []
+    runs: dict[str, Series] = {}
     for run_id, run_rows in by_run.items():
         run_rows.sort(key=lambda r: int(r.get("timesteps", 0)))
         s = Series(version=version, run_id=run_id)
@@ -94,8 +96,27 @@ def _to_series(version: str, rows: list[dict[str, object]]) -> list[Series]:
             s.timesteps.append(int(row.get("timesteps", 0)))
             s.minutes.append(cum_seconds / 60.0)
             s.reward.append(float(row["ep_rew_mean"]))  # type: ignore[arg-type]
-        series.append(s)
-    return series
+        runs[run_id] = s
+    return runs
+
+
+def _stitch(runs: list[Series]) -> Series:
+    """Concatenate runs end-to-end. PPO resets timesteps + wall-clock per run,
+    so offset both axes by the running total — a resumed run continues the
+    previous one's timeline instead of restarting at 0."""
+    out = Series(version=runs[0].version, run_id="chain")
+    t_offset = 0
+    m_offset = 0.0
+    for s in runs:
+        for t, m, r in zip(s.timesteps, s.minutes, s.reward, strict=True):
+            out.timesteps.append(t_offset + t)
+            out.minutes.append(m_offset + m)
+            out.reward.append(r)
+        if out.timesteps:
+            t_offset = out.timesteps[-1]
+        if out.minutes:
+            m_offset = out.minutes[-1]
+    return out
 
 
 def _dedupe_consecutive(s: Series) -> Series:
@@ -123,34 +144,36 @@ def _rolling_mean(values: list[float], window: int) -> list[float]:
     return out
 
 
-def collect(version: str, *, all_runs: bool, dedupe: bool) -> list[Series]:
+def collect(version: str, *, stitch: bool, dedupe: bool) -> list[Series]:
     path = _metrics_path(version)
     if path is None:
         print(f"[{version}] no metrics file found — skipping")
         return []
-    rows = _load_rollouts(path)
-    runs = _to_series(version, rows)
+    rows, starts = _load_rows(path)
+    runs = _to_runs(version, rows)
     if not runs:
         print(f"[{version}] no rollout_end rows with a reward in {path}")
         return []
-    runs.sort(key=len, reverse=True)
-    chosen = runs if all_runs else runs[:1]
-    if len(runs) > 1 and not all_runs:
-        skipped = ", ".join(f"{r.run_id[:8]}({len(r)})" for r in runs[1:])
-        print(
-            f"[{version}] {len(runs)} runs in {path.name}; kept {chosen[0].run_id[:8]} "
-            f"({len(chosen[0])} pts), skipped {skipped}"
-        )
+
+    # Order the runs into their training chain (a later run resumes from an
+    # earlier one), oldest first.
+    ordered = sorted(runs.values(), key=lambda s: (starts.get(s.run_id, ""), s.run_id))
+
+    if stitch and len(ordered) > 1:
+        chain = " -> ".join(f"{s.run_id[:6]}({len(s)})" for s in ordered)
+        print(f"[{version}] stitched {len(ordered)} runs: {chain}")
+        series = [_stitch(ordered)]
+    else:
+        series = ordered
+
     if dedupe:
-        chosen = [_dedupe_consecutive(s) for s in chosen]
-    for s in chosen:
+        series = [_dedupe_consecutive(s) for s in series]
+
+    for s in series:
         best = max(s.reward) if s.reward else float("nan")
         final = s.reward[-1] if s.reward else float("nan")
-        print(
-            f"[{version}] run {s.run_id[:8]}: {len(s)} clean pts, "
-            f"best={best:.2f}, final={final:.2f}"
-        )
-    return chosen
+        print(f"[{version}] {len(s)} clean pts, best={best:.2f}, final={final:.2f}")
+    return series
 
 
 def write_csv(all_series: list[Series], out_csv: Path) -> None:
@@ -172,15 +195,15 @@ def plot(all_series: list[Series], out_png: Path, *, smooth: int) -> None:
 
     fig, (ax_steps, ax_time) = plt.subplots(1, 2, figsize=(14, 6), sharey=True)
     for s in all_series:
-        label = f"{s.version} ({s.run_id[:6]})"
+        label = s.version if s.run_id == "chain" else f"{s.version} ({s.run_id[:6]})"
         ax_steps.plot(s.timesteps, s.reward, alpha=0.45 if smooth > 1 else 0.9, label=label)
         ax_time.plot(s.minutes, s.reward, alpha=0.45 if smooth > 1 else 0.9, label=label)
         if smooth > 1:
             sm = _rolling_mean(s.reward, smooth)
-            ax_steps.plot(s.timesteps, sm, linewidth=2.0, label=f"{s.version} (smooth)")
-            ax_time.plot(s.minutes, sm, linewidth=2.0, label=f"{s.version} (smooth)")
+            ax_steps.plot(s.timesteps, sm, linewidth=2.0, label=f"{label} (smooth)")
+            ax_time.plot(s.minutes, sm, linewidth=2.0, label=f"{label} (smooth)")
 
-    ax_steps.set_xlabel("training timesteps")
+    ax_steps.set_xlabel("training timesteps (stitched across runs)")
     ax_steps.set_ylabel("score  (ep_rew_mean ≈ final game score)")
     ax_steps.set_title("Score vs training iterations")
     ax_time.set_xlabel("training time (minutes, cumulative)")
@@ -188,7 +211,7 @@ def plot(all_series: list[Series], out_png: Path, *, smooth: int) -> None:
     for ax in (ax_steps, ax_time):
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=8)
-    fig.suptitle("rl_macro learning curves (cleaned, de-duplicated)")
+    fig.suptitle("rl_macro learning curves (stitched, de-duplicated)")
     fig.tight_layout()
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=140)
@@ -199,14 +222,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--versions", nargs="+", default=list(DEFAULT_VERSIONS))
     parser.add_argument("--out", default="rl_training", help="output stem (.png/.csv appended)")
-    parser.add_argument("--all-runs", action="store_true", help="keep every run, not just longest")
+    parser.add_argument(
+        "--all-runs", action="store_true", help="do NOT stitch; one line per run_id"
+    )
     parser.add_argument("--no-dedupe", action="store_true", help="keep repeated ep_rew_mean values")
     parser.add_argument("--smooth", type=int, default=1, help="rolling-mean window (1 = off)")
     args = parser.parse_args(argv)
 
     all_series: list[Series] = []
     for version in args.versions:
-        all_series.extend(collect(version, all_runs=args.all_runs, dedupe=not args.no_dedupe))
+        all_series.extend(collect(version, stitch=not args.all_runs, dedupe=not args.no_dedupe))
     if not all_series:
         print("no data to plot")
         return 1

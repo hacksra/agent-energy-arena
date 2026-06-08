@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Agent Energy Arena</title>
+  <link rel="stylesheet" href="/ui/style.css" />
+</head>
+<body>
+  <header id="topbar">
+    <div class="metric"><span class="label">Day</span><span id="day">—</span></div>
+    <div class="metric"><span class="label">Treasury</span>$<span id="treasury">—</span></div>
+    <div class="metric" title="unemployed / population (used) / housing capacity"><span class="label">Population</span><span id="population">—</span></div>
+    <div class="metric" title="staffed / total jobs across all tiles"><span class="label">Jobs</span><span id="jobs">—</span></div>
+    <div class="metric"><span class="label">Happiness</span><span id="happiness">—</span></div>
+    <div class="metric"><span class="label">Balance</span><span id="balance" class="balance-badge">—</span></div>
+    <button id="play-btn" title="Play / Pause (Space) — auto-advance at 500 ms/day">▶ Play</button>
+    <button id="fast-btn" title="Fast / Pause (Shift+Space) — auto-advance at 250 ms/day">⏩ Fast</button>
+    <button id="prev-day" title="Peek previous recorded day — read-only; Next Day snaps back to live">◀ Prev Day</button>
+    <button id="next-day">Next Day</button>
+    <button id="reset-btn" title="Reset the world (wipe state, keep seed, day → 0)">Reset</button>
+    <button id="load-run" title="Load a recorded run folder (metadata.json + states.jsonl)">Load run</button>
+    <input id="replay-files" type="file" webkitdirectory directory multiple hidden />
+    <button id="agent-play-btn" title="Attach an agent.py from a repo folder; the agent acts each /step">
+      <span id="agent-status-dot" class="agent-status-dot hidden"></span>
+      <span id="agent-play-label">Agent Play</span>
+      <span id="agent-folder-label" class="agent-folder-label hidden"></span>
+    </button>
+    <button id="agent-detach-btn" class="hidden" title="Detach the attached agent — human regains control">Detach</button>
+  </header>
+  <div id="replaybar" class="replay-bar hidden">
+    <span id="replay-badge" class="replay-badge">(no run loaded)</span>
+    <button id="replay-back" title="Step back (← key)">← Step back</button>
+    <input id="replay-slider" type="range" min="0" max="0" value="0" />
+    <span id="replay-day-label" class="replay-day-label">Day — / —</span>
+    <button id="replay-forward" title="Step forward (→ key)">Step forward →</button>
+    <button id="replay-close">Close replay</button>
+  </div>
+  <nav id="tabs">
+    <button class="tab active" data-tab="map">Map</button>
+    <button class="tab" data-tab="wells">Wells</button>
+    <button class="tab" data-tab="events">Events</button>
+    <button class="tab" data-tab="finance">Finance</button>
+  </nav>
+  <main>
+    <section id="tab-map" class="tabpanel active">
+      <div id="leftcol">
+        <aside id="powerpanel" class="side-panel">
+          <h2>Supply vs demand — next 24h (projected)</h2>
+          <div id="power-margin" class="power-margin"></div>
+          <svg id="powerchart" viewBox="0 0 480 200" preserveAspectRatio="none"></svg>
+          <div id="powerlegend">
+            <span class="legend-item"><span class="legend-swatch swatch-supply"></span>Supply (proj.)</span>
+            <span class="legend-item"><span class="legend-swatch swatch-demand"></span>Demand (proj.)</span>
+            <span class="legend-item"><span class="legend-swatch swatch-supply legend-dashed"></span>Supply (yesterday)</span>
+            <span class="legend-item"><span class="legend-swatch swatch-demand legend-dashed"></span>Demand (yesterday)</span>
+          </div>
+          <h2>Plants — current output</h2>
+          <ul id="plantlist"></ul>
+        </aside>
+        <aside id="actionspanel" class="side-panel">
+          <h2>Actions — <span id="actions-day-range">day —</span></h2>
+          <ul id="actionslist" class="actions-list"></ul>
+        </aside>
+      </div>
+      <div id="canvascol">
+        <div id="canvasrow">
+          <canvas id="grid" width="640" height="640"></canvas>
+          <div id="toast" class="toast"></div>
+          <div id="hover-popup" class="hover-popup hidden"></div>
+        </div>
+        <div id="subsurfacepanel" class="side-panel">
+          <div id="subcontrols">
+            <label>Axis
+              <select id="sub-axis">
+                <option value="x">X (slice fixes x)</option>
+                <option value="y" selected>Y (slice fixes y)</option>
+              </select>
+            </label>
+            <label>Slice
+              <input id="sub-slice" type="number" min="0" max="31" value="16" />
+            </label>
+            <div id="sub-stats" class="sub-stats">—</div>
+          </div>
+          <div id="subview">
+            <svg id="subchart" viewBox="0 0 640 320" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+          <div id="sublegend">
+            <span class="legend-item">
+              <span class="legend-swatch sub-revealed-swatch"></span>
+              Revealed (color = reservoir_id; oil estimate on hover)
+            </span>
+            <span class="legend-item">
+              <span class="legend-swatch sub-unrevealed-swatch"></span>
+              Unrevealed (outline)
+            </span>
+          </div>
+          <p class="sub-hint">
+            Survey → Drill flow: pick <b>Survey</b> in the right rail, click the map to
+            reveal an N×N column at all depths. Then pick <b>Drill</b>, click a revealed
+            voxel here to lock its <code>(x, y, target_z)</code>, and click the same
+            surface tile on the canvas to fire <code>POST /drill</code>. Resurveys add
+            independent noise samples. ▼ = production well, ▲ = injection well.
+          </p>
+          <p id="sub-target" class="sub-hint sub-target hidden"></p>
+        </div>
+      </div>
+      <aside id="buildmenu" class="side-panel">
+        <h2>Subsurface tools</h2>
+        <ul id="sublist">
+          <li id="mode-survey" class="modeItem" data-mode="survey">
+            <span class="swatch sub-survey-swatch"></span>
+            <div class="bi-text">
+              <div class="bi-name">Survey</div>
+              <div class="bi-desc">Click canvas to reveal an N×N column. Right-click cancels.</div>
+              <div class="bi-cost">
+                size
+                <input id="survey-size" type="number" min="4" max="16" value="4" />
+                · <span id="survey-cost-preview">$15,000</span>
+              </div>
+            </div>
+          </li>
+          <li id="mode-drill" class="modeItem" data-mode="drill">
+            <span class="swatch sub-drill-swatch"></span>
+            <div class="bi-text">
+              <div class="bi-name">Drill</div>
+              <div class="bi-desc">Pick voxel in the cross-section below, then click canvas.</div>
+              <div class="bi-cost">
+                <label><input type="radio" name="drill-type" value="production" checked /> production</label>
+                <label><input type="radio" name="drill-type" value="injection" /> injection</label>
+                · <span id="drill-cost-preview">—</span>
+              </div>
+            </div>
+          </li>
+        </ul>
+        <h2 class="palette-sep">Build</h2>
+        <ul id="buildlist"></ul>
+        <p id="buildhint">Click a tile type, then click the grid. Right-click a tile to demolish.</p>
+      </aside>
+    </section>
+    <section id="tab-wells" class="tabpanel">
+      <div id="wellswrap">
+        <div id="wells-stats" class="wells-stats">—</div>
+        <table id="wellstable">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Type</th>
+              <th>(x, y, z)</th>
+              <th>Setpoint (bbl/day)</th>
+              <th>Actual</th>
+              <th>Cumulative</th>
+              <th>Boost</th>
+              <th>Supports</th>
+            </tr>
+          </thead>
+          <tbody id="wellstable-body"></tbody>
+        </table>
+        <p class="wells-hint">
+          Drill production wells via <code>POST /drill</code>; surveyed
+          reservoirs (cross-section below the map) show the best targets.
+          Setpoint slider calls <code>POST /control/well</code>.
+        </p>
+        <h2>Refineries</h2>
+        <div id="refineries-stats" class="wells-stats">—</div>
+        <table id="refineriestable">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>(x, y)</th>
+              <th>Setpoint (bbl/day)</th>
+              <th>Throughput (yesterday)</th>
+              <th>Refined (yesterday)</th>
+            </tr>
+          </thead>
+          <tbody id="refineriestable-body"></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="tab-events" class="tabpanel">
+      <div id="eventswrap">
+        <div id="scenario-panel" class="scenario-panel">
+          <h2>Scenario</h2>
+          <div class="scenario-readout">
+            <span class="scenario-readout-label">Attached:</span>
+            <span id="scenario-current" class="scenario-current">(none)</span>
+          </div>
+          <pre id="scenario-description" class="scenario-description hidden"></pre>
+          <pre id="scenario-source" class="scenario-source hidden"></pre>
+          <div class="scenario-controls">
+            <button id="scenario-choose" class="scenario-btn">Choose scenario</button>
+            <button id="scenario-detach" class="scenario-btn">Detach</button>
+          </div>
+          <p class="scenario-hint">
+            Opens a picker populated from <code>GET /scenarios</code>;
+            Confirm calls <code>POST /scenario</code>. Detach re-attaches
+            <code>scenarios.baseline</code> (a NullScenario subclass, so
+            the readout flips to <code>(none)</code>). Disabled in replay
+            mode.
+          </p>
+        </div>
+        <h2>Active events</h2>
+        <table id="eventstable">
+          <thead>
+            <tr>
+              <th>Type</th>
+              <th>Started day</th>
+              <th>Ends day</th>
+              <th>Days left</th>
+              <th>Severity / detail</th>
+            </tr>
+          </thead>
+          <tbody id="eventstable-body"></tbody>
+        </table>
+        <h2>History (most recent first)</h2>
+        <table id="eventshistorytable">
+          <thead>
+            <tr>
+              <th>Type</th>
+              <th>Started day</th>
+              <th>Ends day</th>
+              <th>Severity / detail</th>
+            </tr>
+          </thead>
+          <tbody id="eventshistorytable-body"></tbody>
+        </table>
+        <p class="events-hint">
+          Events sample once at the start of each simulated day from a
+          dedicated <code>event_rng</code> stream. Regulatory tightening
+          is capped at 3 occurrences per game.
+        </p>
+      </div>
+    </section>
+    <section id="tab-finance" class="tabpanel">
+      <div id="financewrap">
+        <h2>Finance — yesterday</h2>
+        <ul id="financelist" class="finance-list"></ul>
+      </div>
+    </section>
+  </main>
+  <div id="modal" class="modal-backdrop">
+    <div class="modal">
+      <h3 id="modal-title">Drill possibly-empty rock?</h3>
+      <p id="modal-body"></p>
+      <div class="modal-actions">
+        <button id="modal-cancel">Cancel</button>
+        <button id="modal-confirm" class="primary">Drill anyway</button>
+      </div>
+    </div>
+  </div>
+  <div id="scenario-attach-modal" class="modal-backdrop">
+    <div class="modal">
+      <h3>Attach a scenario</h3>
+      <p>
+        Lists scenarios discovered under the repo's <code>scenarios/</code>
+        package. Confirm calls <code>POST /scenario</code> with the
+        selected dotted path.
+      </p>
+      <label for="scenario-select">Scenario</label>
+      <select id="scenario-select"></select>
+      <div class="modal-actions">
+        <button id="scenario-attach-cancel">Cancel</button>
+        <button id="scenario-attach-confirm" class="primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+  <div id="agent-modal" class="modal-backdrop">
+    <div class="modal">
+      <h3>Attach an agent</h3>
+      <p>
+        Loads <code>agent.py</code> from a repo-relative folder. The agent's
+        <code>act(state)</code> runs once before every <code>/step</code>;
+        actions land in the action log the same way human-submitted ones do.
+      </p>
+      <label for="agent-folder-select">Folder</label>
+      <select id="agent-folder-select"></select>
+      <div class="modal-actions">
+        <button id="agent-attach-cancel">Cancel</button>
+        <button id="agent-attach-confirm" class="primary">Attach</button>
+      </div>
+    </div>
+  </div>
+  <script src="/ui/app.js"></script>
+</body>
+</html>

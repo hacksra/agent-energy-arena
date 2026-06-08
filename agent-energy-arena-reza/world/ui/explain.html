@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agent Explainer — EAGE 2026 (reza)</title>
+<style>
+  :root { --bg:#0f1419; --panel:#1a2230; --ink:#e6edf3; --mut:#8b98a9; --acc:#4fd1c5; --warn:#f6ad55; --bad:#fc8181; --good:#68d391; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:14px 20px; background:var(--panel); border-bottom:1px solid #2a3548; display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; }
+  header .sub { color:var(--mut); font-size:12px; }
+  .tabs { display:flex; gap:8px; }
+  .tab { padding:6px 14px; border-radius:6px; background:#222c3c; color:var(--ink); border:1px solid #2a3548; cursor:pointer; }
+  .tab.active { background:var(--acc); color:#0f1419; font-weight:600; }
+  main { padding:18px 20px; max-width:1100px; margin:0 auto; }
+  .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:14px; }
+  select, button { font:inherit; padding:7px 12px; border-radius:6px; border:1px solid #2a3548; background:#222c3c; color:var(--ink); cursor:pointer; }
+  button.primary { background:var(--acc); color:#0f1419; font-weight:600; border:none; }
+  select { min-width:340px; }
+  .hint { color:var(--mut); font-size:12px; }
+  .card { background:var(--panel); border:1px solid #2a3548; border-radius:8px; padding:14px; margin-bottom:12px; }
+  .kpis { display:flex; gap:18px; flex-wrap:wrap; }
+  .kpi { font-size:13px; } .kpi b { color:var(--acc); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:7px 9px; border-bottom:1px solid #243044; vertical-align:top; }
+  th { color:var(--mut); font-weight:600; position:sticky; top:0; background:var(--panel); }
+  td.day { color:var(--mut); white-space:nowrap; }
+  td.act { font-weight:600; }
+  .act-build { color:var(--good); } .act-retire,.act-demolish { color:var(--warn); }
+  .act-rescue,.act-recovery { color:var(--bad); } .act-survey,.act-drill { color:var(--acc); }
+  td.cause { color:#cbd5e0; } td.fc { color:var(--mut); font-style:italic; }
+  .pill { display:inline-block; padding:1px 7px; border-radius:10px; font-size:11px; background:#243044; color:var(--mut); }
+  .neg { color:var(--bad); } .pos { color:var(--good); }
+  .empty { color:var(--mut); padding:30px; text-align:center; }
+  #live-status { font-size:12px; color:var(--mut); }
+  .scroll { max-height:70vh; overflow:auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛢️ Agent Explainer</h1>
+  <span class="sub">the "why" behind every decision · live + replay of server-side runs</span>
+  <div class="tabs" style="margin-left:auto">
+    <div class="tab active" data-tab="live">● Live (attached agent)</div>
+    <div class="tab" data-tab="runs">⟲ Load run (this server)</div>
+  </div>
+</header>
+
+<main>
+  <!-- LIVE -->
+  <section id="panel-live">
+    <div class="row">
+      <button class="primary" id="live-refresh">Refresh now</button>
+      <label class="hint"><input type="checkbox" id="live-auto" checked /> auto-refresh every 2s</label>
+      <span id="live-status"></span>
+    </div>
+    <p class="hint">Attach an agent in the main UI (Agent Play → pick <code>submit</code> or <code>submit_llm</code>), then step.
+       Each decision the agent makes is explained below as <b>action · cause · forecast</b>.</p>
+    <div class="card scroll"><table id="live-table"><thead>
+      <tr><th>Day</th><th>Treasury</th><th>Pop</th><th>Action</th><th>Why (cause)</th><th>Forecast</th></tr>
+    </thead><tbody><tr><td colspan="6" class="empty">No rationale yet — attach an agent and step in the main UI.</td></tr></tbody></table></div>
+  </section>
+
+  <!-- RUNS -->
+  <section id="panel-runs" hidden>
+    <div class="row">
+      <select id="run-select"><option value="">— pick a recorded run on this server —</option></select>
+      <button class="primary" id="run-load">Load</button>
+      <span class="hint" id="run-count"></span>
+    </div>
+    <div class="card" id="run-meta" hidden><div class="kpis" id="run-kpis"></div></div>
+    <div class="card scroll" id="run-body">
+      <div class="empty">Pick a run and click Load — runs are read from this server's <code>runs/</code> folder,
+        so you can browse runs made on the remote machine without copying anything.</div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const fmt$ = v => (v==null?"—":(v<0?'-':'')+'$'+Math.abs(Math.round(v)).toLocaleString());
+const actClass = a => { a=(a||'').toLowerCase();
+  if(a.includes('build')) return 'act-build'; if(a.includes('retire')||a.includes('demolish')) return 'act-retire';
+  if(a.includes('rescue')||a.includes('recovery')) return 'act-rescue'; if(a.includes('survey')||a.includes('drill')) return 'act-survey';
+  return ''; };
+
+// tabs
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active')); t.classList.add('active');
+  $('#panel-live').hidden = t.dataset.tab!=='live'; $('#panel-runs').hidden = t.dataset.tab!=='runs';
+  if(t.dataset.tab==='runs') loadRunList();
+});
+
+// ---------- LIVE ----------
+function rowsFor(rat){
+  if(!rat||!rat.length) return '<tr><td colspan="6" class="empty">No rationale yet — attach an agent (submit / submit_llm) and step.</td></tr>';
+  return rat.slice().reverse().map(r=>{
+    const t = r.treasury, tc = t<0?'neg':'pos';
+    return `<tr><td class="day">d${r.day}</td><td class="${tc}">${fmt$(t)}</td><td>${r.pop??'—'}</td>`+
+      `<td class="act ${actClass(r.action)}">${r.action||'—'}</td><td class="cause">${r.cause||''}</td><td class="fc">${r.forecast||''}</td></tr>`;
+  }).join('');
+}
+async function refreshLive(){
+  try{
+    const r = await fetch('/agent/rationale'); const d = await r.json();
+    $('#live-table').tBodies[0].innerHTML = rowsFor(d.rationale);
+    $('#live-status').textContent = d.rationale && d.rationale.length ? `${d.rationale.length} decisions logged · updated ${new Date().toLocaleTimeString()}` : 'no agent attached (or no decisions yet)';
+  }catch(e){ $('#live-status').textContent = 'server unreachable'; }
+}
+$('#live-refresh').onclick = refreshLive;
+let liveTimer = setInterval(()=>{ if($('#live-auto').checked && !$('#panel-live').hidden) refreshLive(); }, 2000);
+refreshLive();
+
+// ---------- RUNS ----------
+async function loadRunList(){
+  try{
+    const r = await fetch('/runs'); const d = await r.json();
+    const sel = $('#run-select'); const cur = sel.value;
+    sel.innerHTML = '<option value="">— pick a recorded run on this server —</option>' +
+      d.runs.map(x=>{ const m=x.metadata||{}; const sc=m.scenario||m.scenario_dotted_path||''; const sd=(m.seed!=null?`seed ${m.seed}`:'');
+        return `<option value="${x.run_id}">${x.run_id}${sc?'  ·  '+sc:''}${sd?'  ·  '+sd:''}</option>`; }).join('');
+    sel.value = cur; $('#run-count').textContent = `${d.runs.length} runs on this server`;
+  }catch(e){ $('#run-count').textContent = 'server unreachable'; }
+}
+async function fetchJsonl(rid, name){
+  const r = await fetch(`/runs/${rid}/${name}`); if(!r.ok) return [];
+  const txt = await r.text(); return txt.split('\n').filter(l=>l.trim()).map(l=>{try{return JSON.parse(l);}catch{return null;}}).filter(Boolean);
+}
+// summarize raw /survey,/drill,/build... actions into a readable label when no rationale exists
+function labelAction(a){
+  const ep=(a.endpoint||'').replace('/',''); const p=a.params||{}; const ok=a.ok===false?' (rejected)':'';
+  if(ep==='build') return `build ${p.tile_type} @${p.x},${p.y}${ok}`;
+  if(ep==='survey') return `survey ${p.size||''} @${p.x},${p.y}${ok}`;
+  if(ep==='drill') return `drill ${p.well_type||p.type||''} @${p.x},${p.y}${ok}`;
+  if(ep==='demolish') return `demolish @${p.x},${p.y}${ok}`;
+  if(ep.startsWith('control')) return `${ep} ${JSON.stringify(p)}${ok}`;
+  if(ep==='step') return `step ${p.days||1}d`;
+  return ep+ok;
+}
+$('#run-load').onclick = async () => {
+  const rid = $('#run-select').value; if(!rid) return;
+  $('#run-body').innerHTML = '<div class="empty">loading…</div>';
+  // KPIs from the lightweight /summary endpoint — never download the multi-MB states.jsonl
+  // client-side (that was the 'loading' hang). renewable_share here is the CUMULATIVE figure
+  // the score uses (not a single day's, which is often 0 under curtailment).
+  let summary = {};
+  try { summary = await (await fetch(`/runs/${rid}/summary`)).json(); } catch(e){}
+  $('#run-kpis').innerHTML = [
+    ['days', summary.day ?? '—'], ['treasury', fmt$(summary.treasury)],
+    ['population', summary.population ?? '—'],
+    ['happiness', summary.happiness!=null ? Number(summary.happiness).toFixed(2) : '—'],
+    ['renewable', summary.renewable_share!=null ? (summary.renewable_share*100).toFixed(0)+'%' : '—']
+  ].map(([k,v])=>`<span class="kpi">${k}: <b>${v}</b></span>`).join(''); $('#run-meta').hidden=false;
+  // Explainer log: prefer rationale.jsonl (rich, small). Only fetch actions.jsonl if absent.
+  const rationale = await fetchJsonl(rid,'rationale.jsonl');
+  const actions = rationale.length ? [] : await fetchJsonl(rid,'actions.jsonl');
+  let html;
+  if(rationale.length){
+    html = `<p class="hint">${rationale.length} explained decisions (action · cause · forecast).</p>`+
+      `<table><thead><tr><th>Day</th><th>Treasury</th><th>Pop</th><th>Action</th><th>Why</th><th>Forecast</th></tr></thead><tbody>`+
+      rationale.map(r=>`<tr><td class="day">d${r.day}</td><td class="${r.treasury<0?'neg':'pos'}">${fmt$(r.treasury)}</td><td>${r.pop??'—'}</td>`+
+        `<td class="act ${actClass(r.action)}">${r.action||'—'}</td><td class="cause">${r.cause||''}</td><td class="fc">${r.forecast||''}</td></tr>`).join('')+
+      `</tbody></table>`;
+  } else {
+    const real = actions.filter(a=>a.endpoint && a.endpoint!=='/step' && a.endpoint!=='/reset');
+    html = `<p class="hint">No explainer file for this run (made before the rationale recorder, or by a non-reza agent).
+      Showing the raw <b>${real.length} actions</b>. For the full action·cause·forecast explainer, replay our agent live or use <code>analysis/record_run.py</code>.</p>`+
+      `<table><thead><tr><th>When</th><th>Action</th><th>Result</th></tr></thead><tbody>`+
+      real.map(a=>`<tr><td class="day">${(a.ts||'').slice(11,19)||'—'}</td><td class="act ${actClass(a.endpoint)}">${labelAction(a)}</td>`+
+        `<td class="cause">${a.ok===false?'<span class="neg">rejected</span>':'<span class="pos">ok</span>'}</td></tr>`).join('')+
+      `</tbody></table>`;
+  }
+  $('#run-body').innerHTML = html || '<div class="empty">empty run</div>';
+};
+</script>
+</body>
+</html>
