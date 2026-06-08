@@ -160,11 +160,11 @@ def test_rejection_reasons_appear_in_replan_user_message() -> None:
             self,
             *,
             system: str,
-            user: str,
+            user: str | list[dict[str, Any]],
             tools: list[dict[str, Any]],
             max_tokens: int = 2048,
         ) -> LLMResponse:
-            captured["user"] = user
+            captured["user"] = user if isinstance(user, str) else str(user)
             return super().chat(system=system, user=user, tools=tools, max_tokens=max_tokens)
 
     mock = CapturingMock(responses=[_resp([ToolCall("step", {"days": 1})])])

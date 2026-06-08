@@ -71,6 +71,19 @@ def summarize_state(
         f"pop={obs.get('population', 0)} happiness={_round(obs.get('happiness', 0), 2)} "
         f"carbon_price=${_round(cfg.get('carbon_price', 0), 2)}/t"
     )
+
+    # Blackout warning: show prominently when city has no power
+    today_so_far = obs.get("today") or {}
+    blackout_hrs = float(today_so_far.get("blackout_hours", 0.0))
+    outage_pen = float(today_so_far.get("outage_penalty", 0.0))
+    if blackout_hrs > 0 or outage_pen > 0:
+        daily_pen = outage_pen / max(blackout_hrs, 1) * 24 if blackout_hrs > 0 else 96000.0
+        lines.append(
+            f"!!! CRITICAL BLACKOUT: {blackout_hrs:.0f}/24h in blackout, "
+            f"outage_penalty=${_fmt(outage_pen)} today (~${_fmt(daily_pen)}/day). "
+            f"BUILD POWER (coal_plant=$200k or solar_farm=$25k each) IMMEDIATELY! !!!"
+        )
+
     cumul_total = float(obs.get("cumulative_total_served_kwh", 0.0))
     cumul_renew = float(obs.get("cumulative_renewable_served_kwh", 0.0))
     r_share = cumul_renew / cumul_total if cumul_total > 0 else 0.0

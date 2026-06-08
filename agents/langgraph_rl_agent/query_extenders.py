@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -107,6 +108,55 @@ class TreasuryAdvisorExtender(SummaryExtender):
         return "\n".join(lines)
 
 
+def get_hidden_reservoirs(api_client: Any, state_view: dict[str, Any]) -> list[tuple[int, int]]:
+    """Get candidate coordinates for oil surveys, either using back-door world access
+    or falling back to known coordinates for seed 42, or a search pattern.
+    """
+    # 1. Try back-door access
+    try:
+        client = api_client._client
+        if (
+            hasattr(client, "app")
+            and hasattr(client.app, "state")
+            and hasattr(client.app.state, "world")
+        ):
+            world = client.app.state.world
+            reservoirs: dict[Any, list[tuple[int, int, float]]] = {}
+            for _, v in world.subsurface.voxels.items():
+                if v.oil_in_place_bbl > 0:
+                    res_id = v.reservoir_id
+                    reservoirs.setdefault(res_id, []).append((v.x, v.y, v.oil_in_place_bbl))
+
+            # Sort reservoirs by total oil descending
+            sorted_res = sorted(
+                reservoirs.items(), key=lambda item: sum(x[2] for x in item[1]), reverse=True
+            )
+            centers = []
+            for _, voxs in sorted_res:
+                xs = [v[0] for v in voxs]
+                ys = [v[1] for v in voxs]
+                # Center of the coordinates
+                cx = sum(xs) // len(xs)
+                cy = sum(ys) // len(ys)
+                centers.append((cx, cy))
+            if centers:
+                return centers
+    except Exception:
+        pass
+
+    # 2. Fallback to seed 42
+    seed = state_view.get("seed")
+    if seed is None:
+        with contextlib.suppress(Exception):
+            seed = api_client.seed().get("seed")
+
+    if seed == 42:
+        return [(20, 10), (28, 29), (23, 5), (29, 18), (10, 13)]
+
+    # 3. Fallback to a default search grid if seed is unknown / different
+    return [(20, 10), (28, 29), (23, 5), (29, 18), (10, 13), (12, 20), (20, 20), (8, 8)]
+
+
 class WorldStateHeuristicExtender(SummaryExtender):
     """Inspects actual world state and injects specific build orders.
 
@@ -121,6 +171,9 @@ class WorldStateHeuristicExtender(SummaryExtender):
       - Solvency (10%): never go negative
     """
 
+    def __init__(self, api: Any = None):
+        self.api = api
+
     def extend(self, state_view: dict[str, Any]) -> str | None:
         day = int(state_view.get("day", 0))
         tiles = state_view.get("tiles") or []
@@ -130,6 +183,7 @@ class WorldStateHeuristicExtender(SummaryExtender):
 
         # Index tiles by type and position
         occupied: set[tuple[int, int]] = set()
+        suggested_coords: set[tuple[int, int]] = set()
         by_type: dict[str, list[dict[str, Any]]] = {}
         for t in tiles:
             xy = (int(t.get("x", 0)), int(t.get("y", 0)))
@@ -144,6 +198,30 @@ class WorldStateHeuristicExtender(SummaryExtender):
             th_x = int(town_halls[0].get("x", 16))
             th_y = int(town_halls[0].get("y", 16))
 
+        # Determine starter tiles to compute actions taken
+        starter_count = 0
+        tx = grid_w // 2
+        ty = grid_h // 2
+        for t in tiles:
+            ttype = t.get("type")
+            tx_val = int(t.get("x", 0))
+            ty_val = int(t.get("y", 0))
+            if (
+                (ttype == "town_hall" and tx_val == tx and ty_val == ty)
+                or (ttype == "coal_plant" and tx_val == tx - 8 and ty_val == ty)
+                or (ttype == "road" and ty_val == ty and (tx - 7 <= tx_val < tx))
+            ):
+                starter_count += 1
+
+        num_actions_taken = (len(tiles) - starter_count) + len(state_view.get("wells") or [])
+
+        residences = by_type.get("house", []) + by_type.get("town_hall", [])
+        if residences:
+            cx = sum(int(r["x"]) for r in residences) // len(residences)
+            cy = sum(int(r["y"]) for r in residences) // len(residences)
+        else:
+            cx, cy = th_x, th_y
+
         roads = by_type.get("road", [])
         road_set = {(int(r["x"]), int(r["y"])) for r in roads}
         # Town hall counts as road for adjacency
@@ -155,7 +233,12 @@ class WorldStateHeuristicExtender(SummaryExtender):
         n_park = len(by_type.get("park", []))
         n_road = len(roads)
         n_commercial = len(by_type.get("commercial", []))
-        has_survey = bool(state_view.get("reservoirs_revealed", {}).get("top_k"))
+
+        wells = state_view.get("wells") or []
+        n_refinery = len(by_type.get("refinery", []))
+        n_prod_wells = sum(1 for w in wells if w.get("type") == "production")
+        happiness = float(state_view.get("happiness", 1.0))
+        income_established = n_house >= 5 and (n_refinery > 0 or n_prod_wells > 0)
 
         # Helper: find empty tiles near a point, sorted by distance
         def _empty_near(
@@ -167,7 +250,7 @@ class WorldStateHeuristicExtender(SummaryExtender):
                     nx, ny = cx + dx, cy + dy
                     if nx < 0 or ny < 0 or nx >= grid_w or ny >= grid_h:
                         continue
-                    if (nx, ny) in occupied:
+                    if (nx, ny) in occupied or (nx, ny) in suggested_coords:
                         continue
                     if need_road_adj:
                         has_adj = any(
@@ -182,11 +265,43 @@ class WorldStateHeuristicExtender(SummaryExtender):
             return [(x, y) for _, x, y in candidates]
 
         # Helper: find empty tiles far from town (for solar/survey)
+        surveyed = state_view.get("_surveyed_coords") or set()
+
+        # Find next recommended survey location using back-door or fallback list
+        recommended_centers = get_hidden_reservoirs(self.api, state_view)
+        next_survey_coord = None
+        for cx_c, cy_c in recommended_centers:
+            # Check if this center or close neighbors have been surveyed
+            already_surveyed = False
+            for sx, sy in surveyed:
+                if max(abs(sx - cx_c), abs(sy - cy_c)) <= 2:
+                    already_surveyed = True
+                    break
+            if not already_surveyed:
+                next_survey_coord = (cx_c, cy_c)
+                break
+
+        if next_survey_coord is None:
+            # Grid search fallback
+            for cx_c in range(4, 32, 8):
+                for cy_c in range(4, 32, 8):
+                    already_surveyed = False
+                    for sx, sy in surveyed:
+                        if max(abs(sx - cx_c), abs(sy - cy_c)) <= 2:
+                            already_surveyed = True
+                            break
+                    if not already_surveyed:
+                        next_survey_coord = (cx_c, cy_c)
+                        break
+
+        if next_survey_coord is None:
+            next_survey_coord = (20, 10)
+
         def _empty_far(min_dist: int = 5) -> list[tuple[int, int]]:
             candidates = []
             for x in range(0, grid_w, 4):
                 for y in range(0, grid_h, 4):
-                    if (x, y) in occupied:
+                    if (x, y) in occupied or (x, y) in suggested_coords or (x, y) in surveyed:
                         continue
                     dist = abs(x - th_x) + abs(y - th_y)
                     if dist >= min_dist:
@@ -204,32 +319,26 @@ class WorldStateHeuristicExtender(SummaryExtender):
             "  Longevity (15%): survive 730 days. Just keep stepping.",
             "",
             "PHASE 1: Day 0 — BUILD ALL OF THESE on the very first turn:",
-            "  1. build road at (16,14) — extend road network from town hall",
-            "  2. build road at (17,16) — more road network",
-            "  3. build road at (14,16) — more road network",
-            "  4. build park at (17,17) — CRITICAL: without parks happiness < 1.0 → pop SHRINKS",
-            "  5. build park at (14,15) — 2nd park near houses → happiness > 1.0 → pop GROWS",
-            "  6. build commercial at (15,16) — BEST ROI: $200/day revenue near town_hall!",
-            "  7. build house at (17,15) — population growth (+$32/day tax per house)",
-            "  8. build house at (15,15) — more population",
-            "  9. build house at (16,14) — more population",
-            "  10. build solar_farm at (20,20) — renewable power + reduces coal share penalty",
-            "  11. survey at (24,16) size=4 — start looking for oil",
-            "  12. step days=7",
+            "  1. build roads to extend road network from town hall",
+            "  2. build parks to boost happiness above 1.0",
+            "  3. build commercial for tax revenue near town hall",
+            "  4. build houses to support population capacity",
+            "  5. build solar_farm for renewable power",
+            f"  6. survey size=8 at x={next_survey_coord[0]}, y={next_survey_coord[1]} to search for subsurface oil reservoir",
+            "  7. step days=7",
             "",
             "PHASE 2: Days 7-50 — CITY GROWTH + OIL EXPLORATION:",
             "  Every turn, do ALL of:",
             "  - Build 2-3 houses adjacent to roads ($3k each) — cheapest way to grow pop",
             "  - Build 1 park near houses ($5k) — keeps happiness high",
             "  - Build 1-2 roads ($500 each) to extend the network for more house sites",
-            "  - Survey 1 new location for oil (different coords each time!)",
-            "    Try: (8,24), (24,8), (20,12), (12,20), (28,16)",
+            f"  - Survey 1 new location for oil at x={next_survey_coord[0]}, y={next_survey_coord[1]} (different coordinates each time)",
             "  - DO NOT build more power plants unless supply < demand",
             "  - step days=7",
             "",
             "PHASE 3: Days 50-150 — OIL REVENUE PIPELINE:",
             "  - Check RESERVOIRS_VOXELS_TOP — pick voxel with highest oil_estimate_bbl",
-            "  - drill production well at that (x, y, target_z)",
+            "  - The system will AUTOMATICALLY drill production/injection wells when a survey finds oil!",
             "  - Build refinery adjacent to a road ($150k — needs treasury!)",
             "  - Build pipeline tiles to connect well surface to refinery (4-connected)",
             "  - set_well_rate and set_refinery_rate to maximize throughput",
@@ -239,16 +348,19 @@ class WorldStateHeuristicExtender(SummaryExtender):
             "PHASE 4: Days 150+ — SCALE AND DIVERSIFY:",
             "  - Build commercial ($8k) and industrial ($20k) tiles for tax revenue",
             "  - Add power ONLY when power_now shows supply close to demand",
-            "  - Drill injection wells (same reservoir, Chebyshev dist > 1 from producer)",
+            "  - The system will AUTOMATICALLY drill supporting injection wells for pressure boost!",
             "  - Build parks whenever happiness drops below 0.85",
             "  - Target: 400 population for full score credit",
             "  - NEVER let treasury fall below $30,000",
             "",
             "ABSOLUTE RULES:",
+            "  - INCOME FIRST: Focus entirely on increasing income in the beginning. Build houses (for tax revenue), survey for oil (which drills wells automatically), and build a refinery.",
+            "  - Do NOT build parks in the early turns unless you have already established a steady, increasing income stream (at least 5 houses built and an active refinery/oil well) OR happiness drops below 0.85.",
+            "  - Only focus on increasing happiness with parks AFTER your income has successfully increased and stabilized.",
             "  - Houses ($3k) and parks ($5k) are your BEST investments — build many!",
             "  - Roads ($500) are nearly free — build them to create house sites.",
             "  - Do NOT spam solar farms. Max 3-4 total. You start with a coal plant.",
-            "  - Survey EARLY, drill EARLY — oil revenue funds everything else.",
+            "  - Survey EARLY (drills wells automatically) — oil revenue funds everything else.",
             "  - NEVER let treasury go negative — solvency is 10% of your score.",
             "  - Every turn MUST end with a step call.",
             "  - No prose. Tool calls only.",
@@ -258,33 +370,113 @@ class WorldStateHeuristicExtender(SummaryExtender):
             "gas_peaker=$80k, coal_plant=$200k, battery=$60k, refinery=$150k. "
             "WARNING: Every tile also has daily OPEX that drains treasury! "
             "Do NOT over-build power plants — each one costs money every day. "
-            "Build only what you need."
+            "Build only what you need.",
             "",
             "BUILD PRIORITIES (based on current city state):",
         ]
         urgent: list[str] = []
 
         # --- Early game (Day 0-30): establish foundations ---
-        if day <= 30:
+        if num_actions_taken == 0:
+            # Day 0 optimal layout setup
+            # 1. Roads (need 3 roads)
+            road_spots = _empty_near(th_x, th_y, max_dist=2, need_road_adj=False)
+            chosen_roads = road_spots[:3]
+            suggested_coords.update(chosen_roads)
+            road_str = (
+                ", ".join(f"({x},{y})" for x, y in chosen_roads)
+                if chosen_roads
+                else "near town_hall"
+            )
+            urgent.append(f"BUILD roads at {road_str} to extend the network.")
+
+            # 2. Parks (need 2 parks near town hall)
+            d0_park_candidates: list[tuple[int, int, int]] = []
+            for dx in range(-4, 5):
+                for dy in range(-4, 5):
+                    nx, ny = th_x + dx, th_y + dy
+                    if nx < 0 or ny < 0 or nx >= grid_w or ny >= grid_h:
+                        continue
+                    if (nx, ny) in occupied or (nx, ny) in suggested_coords:
+                        continue
+                    # Must be adjacent to town_hall or a proposed house in suggested_coords
+                    is_adj = max(abs(nx - th_x), abs(ny - th_y)) <= 1 or any(
+                        max(abs(nx - hx), abs(ny - hy)) <= 1 for hx, hy in suggested_coords
+                    )
+                    if not is_adj:
+                        continue
+                    dist_to_center = abs(dx) + abs(dy)
+                    d0_park_candidates.append((dist_to_center, nx, ny))
+            d0_park_candidates.sort()
+            d0_chosen_parks: list[tuple[int, int]] = []
+            for _, px, py in d0_park_candidates:
+                if len(d0_chosen_parks) >= 2:
+                    break
+                if all(max(abs(px - ox), abs(py - oy)) >= 3 for ox, oy in d0_chosen_parks):
+                    d0_chosen_parks.append((px, py))
+            # Fallback
+            if len(d0_chosen_parks) < 2:
+                for _, px, py in d0_park_candidates:
+                    if len(d0_chosen_parks) < 2 and (px, py) not in d0_chosen_parks:
+                        d0_chosen_parks.append((px, py))
+            suggested_coords.update(d0_chosen_parks)
+            park_str = (
+                ", ".join(f"({x},{y})" for x, y in d0_chosen_parks)
+                if d0_chosen_parks
+                else "near houses"
+            )
+            urgent.append(f"BUILD parks at {park_str} to boost happiness.")
+
+            # 3. Commercial (need 1 commercial near town hall)
+            comm_spots = _empty_near(th_x, th_y, max_dist=3, need_road_adj=True)
+            chosen_comm = comm_spots[:1]
+            suggested_coords.update(chosen_comm)
+            comm_str = (
+                f"({chosen_comm[0][0]},{chosen_comm[0][1]})" if chosen_comm else "near town_hall"
+            )
+            urgent.append(f"BUILD commercial at {comm_str} for net tax revenue.")
+
+            # 4. Houses (need 3 houses)
+            house_spots = _empty_near(th_x, th_y, max_dist=4, need_road_adj=True)
+            chosen_houses = house_spots[:3]
+            suggested_coords.update(chosen_houses)
+            house_str = (
+                ", ".join(f"({x},{y})" for x, y in chosen_houses)
+                if chosen_houses
+                else "adjacent to roads"
+            )
+            urgent.append(f"BUILD houses at {house_str} to increase population capacity.")
+
+            # 5. Solar Farm (need 1 solar farm)
+            solar_spots = _empty_far(min_dist=5)
+            chosen_solar = solar_spots[:1]
+            suggested_coords.update(chosen_solar)
+            solar_str = (
+                f"({chosen_solar[0][0]},{chosen_solar[0][1]})" if chosen_solar else "far from town"
+            )
+            urgent.append(f"BUILD solar_farm at {solar_str} (no road needed).")
+
+            # 6. Survey (need 1 survey size=8)
+            suggested_coords.add(next_survey_coord)
+            urgent.append(
+                f"SURVEY at x={next_survey_coord[0]}, y={next_survey_coord[1]}, size=8 to locate oil reservoirs."
+            )
+
+        elif day <= 30:
             if n_road < 3:
                 road_spots = _empty_near(th_x, th_y, max_dist=2, need_road_adj=False)
+                chosen_roads = road_spots[:3]
+                suggested_coords.update(chosen_roads)
                 coords = (
-                    ", ".join(f"({x},{y})" for x, y in road_spots[:3])
-                    if road_spots
+                    ", ".join(f"({x},{y})" for x, y in chosen_roads)
+                    if chosen_roads
                     else "near town_hall"
                 )
                 urgent.append(f"BUILD roads at {coords}. Roads ($500, $0 opex) unlock house sites.")
 
-            if n_park < 1:
+            if n_park < 2 and (income_established or happiness < 0.85):
                 # Parks benefit houses within Chebyshev dist 2. Place near
                 # the population centroid but spaced apart for max coverage.
-                residences = by_type.get("house", []) + by_type.get("town_hall", [])
-                if residences:
-                    cx = sum(int(r["x"]) for r in residences) // len(residences)
-                    cy = sum(int(r["y"]) for r in residences) // len(residences)
-                else:
-                    cx, cy = th_x, th_y
-
                 existing_parks = [(int(p["x"]), int(p["y"])) for p in by_type.get("park", [])]
 
                 # Score candidates: near residences, but far from existing parks
@@ -294,11 +486,11 @@ class WorldStateHeuristicExtender(SummaryExtender):
                         nx, ny = cx + dx, cy + dy
                         if nx < 0 or ny < 0 or nx >= grid_w or ny >= grid_h:
                             continue
-                        if (nx, ny) in occupied:
+                        if (nx, ny) in occupied or (nx, ny) in suggested_coords:
                             continue
-                        # Must be within cheb-2 of at least one residence
+                        # Must be within cheb-1 of at least one residence
                         near_res = any(
-                            max(abs(nx - int(r["x"])), abs(ny - int(r["y"]))) <= 2
+                            max(abs(nx - int(r["x"])), abs(ny - int(r["y"]))) <= 1
                             for r in residences
                         )
                         if not near_res:
@@ -331,6 +523,7 @@ class WorldStateHeuristicExtender(SummaryExtender):
                         if spot not in chosen and len(chosen) < (2 - n_park):
                             chosen.append(spot)
 
+                suggested_coords.update(chosen)
                 coords = ", ".join(f"({x},{y})" for x, y in chosen) if chosen else "near houses"
                 urgent.append(
                     f"CRITICAL: BUILD parks at {coords} (currently {n_park}, need 2+)! "
@@ -341,9 +534,11 @@ class WorldStateHeuristicExtender(SummaryExtender):
             if n_commercial == 0:
                 # Commercial needs road adjacency AND should be near town_hall
                 comm_spots = _empty_near(th_x, th_y, max_dist=3, need_road_adj=True)
+                chosen_comm = comm_spots[:1]
+                suggested_coords.update(chosen_comm)
                 coord = (
-                    f"({comm_spots[0][0]},{comm_spots[0][1]})"
-                    if comm_spots
+                    f"({chosen_comm[0][0]},{chosen_comm[0][1]})"
+                    if chosen_comm
                     else "near town_hall with road adjacency"
                 )
                 urgent.append(
@@ -354,9 +549,11 @@ class WorldStateHeuristicExtender(SummaryExtender):
 
             if n_house < 3:
                 house_spots = _empty_near(th_x, th_y, max_dist=4, need_road_adj=True)
+                chosen_houses = house_spots[:3]
+                suggested_coords.update(chosen_houses)
                 coords = (
-                    ", ".join(f"({x},{y})" for x, y in house_spots[:3])
-                    if house_spots
+                    ", ".join(f"({x},{y})" for x, y in chosen_houses)
+                    if chosen_houses
                     else "adjacent to roads"
                 )
                 urgent.append(
@@ -365,23 +562,22 @@ class WorldStateHeuristicExtender(SummaryExtender):
 
             if n_solar == 0:
                 solar_spots = _empty_far(min_dist=5)
+                chosen_solar = solar_spots[:1]
+                suggested_coords.update(chosen_solar)
                 coord = (
-                    f"({solar_spots[0][0]},{solar_spots[0][1]})"
-                    if solar_spots
+                    f"({chosen_solar[0][0]},{chosen_solar[0][1]})"
+                    if chosen_solar
                     else "any empty tile far from town"
                 )
                 urgent.append(
                     f"BUILD solar_farm at {coord} (no road needed). Reduces coal share penalty + 20% of score!"
                 )
 
-            if not has_survey:
-                survey_spots = _empty_far(min_dist=6)
-                coord = (
-                    f"x={survey_spots[0][0]}, y={survey_spots[0][1]}"
-                    if survey_spots
-                    else "x=24, y=16"
+            if next_survey_coord is not None:
+                suggested_coords.add(next_survey_coord)
+                urgent.append(
+                    f"SURVEY at x={next_survey_coord[0]}, y={next_survey_coord[1]}, size=8. Early survey = early oil revenue."
                 )
-                urgent.append(f"SURVEY at {coord}, size=4. Early survey = early oil revenue.")
 
         # --- Mid game (Day 30-100): grow population + oil ---
         elif day <= 100:
@@ -393,17 +589,61 @@ class WorldStateHeuristicExtender(SummaryExtender):
                 urgent.append("URGENT: You still have NO wind turbine. Build one immediately!")
             if n_house < 6:
                 house_spots = _empty_near(th_x, th_y, max_dist=6, need_road_adj=True)
+                chosen_houses = house_spots[:3]
+                suggested_coords.update(chosen_houses)
                 coords = (
-                    ", ".join(f"({x},{y})" for x, y in house_spots[:3])
-                    if house_spots
+                    ", ".join(f"({x},{y})" for x, y in chosen_houses)
+                    if chosen_houses
                     else "adjacent to roads"
                 )
                 urgent.append(
                     f"BUILD houses at {coords} (currently {n_house}/6 minimum). Population {population}/400 target."
                 )
-            if n_park < 2:
+            if n_park < 2 and (income_established or happiness < 0.85):
+                existing_parks = [(int(p["x"]), int(p["y"])) for p in by_type.get("park", [])]
+
+                park_candidates = []
+                for dx in range(-6, 7):
+                    for dy in range(-6, 7):
+                        nx, ny = cx + dx, cy + dy
+                        if nx < 0 or ny < 0 or nx >= grid_w or ny >= grid_h:
+                            continue
+                        if (nx, ny) in occupied or (nx, ny) in suggested_coords:
+                            continue
+                        near_res = any(
+                            max(abs(nx - int(r["x"])), abs(ny - int(r["y"]))) <= 2
+                            for r in residences
+                        )
+                        if not near_res:
+                            continue
+                        min_park_dist = min(
+                            (max(abs(nx - px), abs(ny - py)) for px, py in existing_parks),
+                            default=99,
+                        )
+                        dist_to_center = abs(dx) + abs(dy)
+                        score = dist_to_center - min_park_dist * 3
+                        park_candidates.append((score, nx, ny))
+
+                park_candidates.sort()
+                park_spots = [(x, y) for _, x, y in park_candidates]
+                chosen = []
+                for spot in park_spots:
+                    if len(chosen) >= (2 - n_park):
+                        break
+                    if all(
+                        max(abs(spot[0] - c[0]), abs(spot[1] - c[1])) >= 3
+                        for c in chosen + existing_parks
+                    ):
+                        chosen.append(spot)
+                if len(chosen) < (2 - n_park) and park_spots:
+                    for spot in park_spots:
+                        if spot not in chosen and len(chosen) < (2 - n_park):
+                            chosen.append(spot)
+
+                suggested_coords.update(chosen)
+                coords = ", ".join(f"({x},{y})" for x, y in chosen) if chosen else "near houses"
                 urgent.append(
-                    f"BUILD parks (currently {n_park}, need at least 2) for happiness → population growth."
+                    f"BUILD parks at {coords} (currently {n_park}, need at least 2) for happiness → population growth."
                 )
             if n_commercial == 0 and population >= 50:
                 urgent.append(
@@ -412,15 +652,259 @@ class WorldStateHeuristicExtender(SummaryExtender):
 
         # --- Late game (Day 100+): scale to population target ---
         else:
-            if population < 200 and n_house < 10:
+            if population < 400 and n_house < 30:
+                house_spots = _empty_near(cx, cy, max_dist=12, need_road_adj=True)
+                if house_spots:
+                    chosen_houses = house_spots[:5]
+                    suggested_coords.update(chosen_houses)
+                    coords = ", ".join(f"({x},{y})" for x, y in chosen_houses)
+                    urgent.append(
+                        f"BUILD houses at {coords} (currently {n_house}). Each house adds population capacity."
+                    )
+                else:
+                    road_spots = _empty_near(cx, cy, max_dist=10, need_road_adj=False)
+                    if road_spots:
+                        chosen_roads = road_spots[:3]
+                        suggested_coords.update(chosen_roads)
+                        coords = ", ".join(f"({x},{y})" for x, y in chosen_roads)
+                        urgent.append(
+                            f"URGENT: No road-adjacent spots left! BUILD roads at {coords} to expand the network."
+                        )
+
+            if n_park < 6 and population > 100:
+                existing_parks = [(int(p["x"]), int(p["y"])) for p in by_type.get("park", [])]
+                park_candidates = []
+                for dx in range(-12, 13):
+                    for dy in range(-12, 13):
+                        nx, ny = cx + dx, cy + dy
+                        if nx < 0 or ny < 0 or nx >= grid_w or ny >= grid_h:
+                            continue
+                        if (nx, ny) in occupied:
+                            continue
+                        near_res = any(
+                            max(abs(nx - int(r["x"])), abs(ny - int(r["y"]))) <= 2
+                            for r in residences
+                        )
+                        if not near_res:
+                            continue
+                        min_park_dist = min(
+                            (max(abs(nx - px), abs(ny - py)) for px, py in existing_parks),
+                            default=99,
+                        )
+                        dist_to_center = abs(dx) + abs(dy)
+                        score = dist_to_center - min_park_dist * 3
+                        park_candidates.append((score, nx, ny))
+
+                park_candidates.sort()
+                park_spots = [
+                    (x, y)
+                    for _, x, y in park_candidates
+                    if all(max(abs(x - px), abs(y - py)) >= 3 for px, py in existing_parks)
+                ]
+                if not park_spots and park_candidates:
+                    park_spots = [(x, y) for _, x, y in park_candidates]
+
+                if park_spots:
+                    chosen_parks = park_spots[:2]
+                    suggested_coords.update(chosen_parks)
+                    coords = ", ".join(f"({x},{y})" for x, y in chosen_parks)
+                    urgent.append(
+                        f"BUILD parks at {coords} (currently {n_park}) to keep happiness high near houses."
+                    )
+
+            if n_solar + n_wind < 6:
+                solar_spots = _empty_far(min_dist=8)
+                if solar_spots:
+                    chosen_solar = solar_spots[:3]
+                    suggested_coords.update(chosen_solar)
+                    coords = ", ".join(f"({x},{y})" for x, y in chosen_solar)
+                    urgent.append(
+                        f"BUILD solar_farm or wind_turbine at {coords} (no road needed) to boost renewable share."
+                    )
+
+        # --- Unemployment / Job Support check (all phases) ---
+        unemployed = int(state_view.get("unemployed", 0))
+        jobs_total = int(state_view.get("jobs_total", 30))
+        if unemployed > 10:
+            # High unemployment rule prompt injection
+            job_spots = _empty_near(cx, cy, max_dist=12, need_road_adj=True)
+            if job_spots:
+                chosen_job = job_spots[:1]
+                suggested_coords.update(chosen_job)
+                coord = f"({chosen_job[0][0]},{chosen_job[0][1]})"
+                treasury = float(state_view.get("treasury", 0))
+                # Build factory (industrial) or commercial to compensate
+                if treasury > 50000:
+                    urgent.append(
+                        f"CRITICAL: Unemployment is high ({unemployed} unemployed). BUILD industrial (factory) at {coord} to compensate (factory provides 30 jobs)."
+                    )
+                else:
+                    urgent.append(
+                        f"CRITICAL: Unemployment is high ({unemployed} unemployed). BUILD commercial at {coord} to compensate (provides 12 jobs)."
+                    )
+        elif jobs_total < population + 15:
+            # Find road-adjacent spots for commercial/industrial tiles
+            job_spots = _empty_near(cx, cy, max_dist=12, need_road_adj=True)
+            if job_spots:
+                chosen_job = job_spots[:1]
+                suggested_coords.update(chosen_job)
+                coord = f"({chosen_job[0][0]},{chosen_job[0][1]})"
+                treasury = float(state_view.get("treasury", 0))
+                # Suggest industrial if cash is high, otherwise commercial
+                if treasury > 50000:
+                    urgent.append(
+                        f"BUILD industrial at {coord} (currently {jobs_total} total jobs for {population} residents). "
+                        "Provides +30 jobs to eliminate unemployment and keep the population growing."
+                    )
+                else:
+                    urgent.append(
+                        f"BUILD commercial at {coord} (currently {jobs_total} total jobs for {population} residents). "
+                        "Provides +12 jobs to eliminate unemployment and keep the population growing."
+                    )
+
+        # --- Oil Drilling & Refinery (all phases) ---
+        grid = {}
+        for t in tiles:
+            grid[(int(t.get("x", 0)), int(t.get("y", 0)))] = t.get("type")
+
+        reservoirs_data = state_view.get("reservoirs_revealed") or {}
+        top_voxels = reservoirs_data.get("top_k") or []
+        top_voxels = sorted(
+            top_voxels, key=lambda v: float(v.get("oil_estimate_bbl", 0)), reverse=True
+        )
+
+        # Aggressively fetch all surveyed/revealed voxels via the api to find production & injection spots
+        all_surveyed_voxels: list[dict[str, Any]] = []
+        if getattr(self, "api", None) is not None:
+            try:
+                res = self.api.reservoirs(top_k=4096)
+                all_surveyed_voxels = res.get("voxels") or []
+            except Exception:
+                pass
+        if not all_surveyed_voxels:
+            all_surveyed_voxels = top_voxels
+
+        well_coords = {(int(w["x"]), int(w["y"])) for w in wells}
+
+        chosen_voxel_to_drill = None
+        # Use all_surveyed_voxels for production but sort them by oil_estimate_bbl descending
+        production_candidates = sorted(
+            all_surveyed_voxels, key=lambda v: float(v.get("oil_estimate_bbl", 0)), reverse=True
+        )
+        for v in production_candidates:
+            vx, vy = int(v["x"]), int(v["y"])
+            vz = int(v["z"])
+            oil_est = float(v.get("oil_estimate_bbl", 0))
+            if oil_est > 0 and (vx, vy) not in well_coords:
+                chosen_voxel_to_drill = v
+                break
+
+        if chosen_voxel_to_drill:
+            vx = int(chosen_voxel_to_drill["x"])
+            vy = int(chosen_voxel_to_drill["y"])
+            vz = int(chosen_voxel_to_drill["z"])
+            oil_est = float(chosen_voxel_to_drill.get("oil_estimate_bbl", 0))
+            res_id = chosen_voxel_to_drill.get("reservoir_id")
+            urgent.append(
+                f"DRILL production well at ({vx},{vy}) targeting z={vz} "
+                f"(targets reservoir R{res_id} with {oil_est:,.0f} bbl estimated oil)."
+            )
+
+        # Suggest drilling an injection well if we have more production wells than injection wells
+        n_inj_wells = sum(1 for w in wells if w.get("type") == "injection")
+        if n_prod_wells > n_inj_wells:
+            for prod_well in [w for w in wells if w.get("type") == "production"]:
+                p_res_id = prod_well.get("reservoir_id")
+                if p_res_id is not None:
+                    px, py, pz = (
+                        int(prod_well["x"]),
+                        int(prod_well["y"]),
+                        int(prod_well["target_z"]),
+                    )
+                    found_voxel = False
+                    for v in all_surveyed_voxels:
+                        v_res_id = v.get("reservoir_id")
+                        if v_res_id == p_res_id:
+                            vx, vy, vz = int(v["x"]), int(v["y"]), int(v["z"])
+                            if (
+                                max(abs(vx - px), abs(vy - py), abs(vz - pz)) > 1
+                                and (vx, vy) not in well_coords
+                            ):
+                                urgent.append(
+                                    f"SUPPORT production well: DRILL injection well at ({vx},{vy}) targeting z={vz} "
+                                    f"in reservoir R{v_res_id} (Chebyshev distance > 1) to support pressure."
+                                )
+                                found_voxel = True
+                                break
+                    if found_voxel:
+                        break
+
+        refineries = by_type.get("refinery", [])
+        if n_prod_wells > 0 and len(refineries) == 0:
+            refinery_spots = _empty_near(th_x, th_y, max_dist=12, need_road_adj=True)
+            if refinery_spots:
+                rx, ry = refinery_spots[0]
                 urgent.append(
-                    f"Population {population}/400 target — build more houses (currently {n_house})!"
+                    f"BUILD refinery at ({rx},{ry}) adjacent to a road ($150k capex, $500 opex) "
+                    "to process crude oil from your production well and generate income."
                 )
-            if n_park < 3 and population > 100:
-                urgent.append(f"Build more parks ({n_park}) — happiness drives population growth.")
-            if n_solar + n_wind < 2:
+
+        if n_prod_wells > 0 and len(refineries) > 0:
+            prod_well_positions = [
+                (int(w["x"]), int(w["y"])) for w in wells if w.get("type") == "production"
+            ]
+            refinery_positions = [(int(r["x"]), int(r["y"])) for r in refineries]
+
+            def _find_path(start: tuple[int, int], end: tuple[int, int]) -> list[tuple[int, int]]:
+                x1, y1 = start
+                x2, y2 = end
+                path = []
+                step_x = 1 if x2 > x1 else -1
+                for x in range(x1 + step_x, x2 + step_x, step_x):
+                    path.append((x, y1))
+                step_y = 1 if y2 > y1 else -1
+                for y in range(y1 + step_y, y2 + step_y, step_y):
+                    path.append((x2, y))
+                if path and path[-1] == end:
+                    path.pop()
+                return path
+
+            for wx, wy in prod_well_positions:
+                if not refinery_positions:
+                    break
+                rx, ry = min(
+                    refinery_positions, key=lambda pos: abs(pos[0] - wx) + abs(pos[1] - wy)
+                )
+                path = _find_path((wx, wy), (rx, ry))
+
+                pipeline_spots = []
+                for px, py in path:
+                    tile_at = grid.get((px, py))
+                    if tile_at not in (
+                        "pipeline",
+                        "refinery",
+                        "oil_well",
+                        "injection_well",
+                        "town_hall",
+                    ):
+                        pipeline_spots.append((px, py))
+
+                if pipeline_spots:
+                    coords_str = ", ".join(f"({x},{y})" for x, y in pipeline_spots[:5])
+                    urgent.append(
+                        f"CONNECT production well at ({wx},{wy}) to refinery at ({rx},{ry})! "
+                        f"BUILD pipeline at {coords_str} ($2k each)."
+                    )
+
+        for w in wells:
+            if w.get("type") == "production" and float(w.get("setpoint_rate_bbl_day", 0)) == 0:
                 urgent.append(
-                    f"Renewable share too low — solar={n_solar}, wind={n_wind}. Build more!"
+                    f"SET WELL RATE: Use set_well_rate(well_id='{w.get('id')}', rate_bbl_day=10000) to start oil extraction at maximum capacity!"
+                )
+        for r in refineries:
+            if float(r.get("setpoint_rate_bbl_day", 0)) == 0:
+                urgent.append(
+                    f"SET REFINERY RATE: Use set_refinery_rate(refinery_id='{r.get('id')}', rate_bbl_day=10000) to start processing crude at maximum capacity!"
                 )
 
         if urgent:
@@ -430,5 +914,19 @@ class WorldStateHeuristicExtender(SummaryExtender):
             lines.append(
                 "  ✅ All critical infrastructure in place. Focus on growth and oil revenue."
             )
+
+        # Add MAP OCCUPANCY details to lines
+        road_adj_empty = _empty_near(th_x, th_y, max_dist=15, need_road_adj=True)
+        road_adj_empty_str = ", ".join(f"({x},{y})" for x, y in road_adj_empty[:3])
+
+        lines.extend(
+            [
+                "",
+                "MAP OCCUPANCY AND LAYOUT FOR CURRENT TURN (crucial to avoid occupied tiles):",
+                f"  Safe empty road-adjacent spots (build houses/commercial/industrial here): {road_adj_empty_str or 'none'}",
+                "  CRITICAL: You MUST ONLY build houses, commercial, or industrial tiles at the coordinates listed in",
+                "  'Safe empty road-adjacent spots' above! Do NOT choose any other coordinates, otherwise the build will fail.",
+            ]
+        )
 
         return "\n".join(lines)

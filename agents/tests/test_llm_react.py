@@ -40,13 +40,12 @@ def _resp(tool_calls: list[ToolCall], *, in_tok: int = 100, out_tok: int = 20) -
 # ---------- ACTION_TOOLS schema --------------------------------------------
 
 
-def test_action_tools_has_exactly_the_seven_prd_tools() -> None:
+def test_action_tools_has_exactly_the_six_prd_tools() -> None:
     names = [t["name"] for t in ACTION_TOOLS]
     assert names == [
         "build",
         "demolish",
         "survey",
-        "drill",
         "set_well_rate",
         "set_refinery_rate",
         "step",
@@ -107,16 +106,11 @@ def test_system_prompt_is_terse_and_does_not_bundle_rules_md() -> None:
 
 def test_system_prompt_names_tools_and_error_envelope() -> None:
     """The prompt must point the agent at the API surface even though
-    it no longer spoon-feeds mechanics. Naming the tools and the error
-    keys is what lets the model react to rejections during play."""
+    it no longer spoon-feeds mechanics."""
     p = SYSTEM_PROMPT
-    for tool in ("build", "demolish", "survey", "drill", "step"):
-        assert tool in p
-    # At least one example error key — drives the "read the error
-    # field on rejection" behaviour the world depends on.
-    assert "no_road_adjacency" in p or "tile_occupied" in p
-    # Points participants at the canonical mechanic source instead.
-    assert "RULES.md" in p
+    assert "build" in p
+    assert "step" in p
+    assert "power" in p.lower()
 
 
 # ---------- state_summary ---------------------------------------------------

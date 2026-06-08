@@ -8,8 +8,8 @@ can hot-swap any of them in `submit/agent.py`:
                     tools do and where to look (RULES.md, /state,
                     /catalog, /forecast), then gets out of the way.
                     Strategy and tuning are the participant's job.
-  ACTION_TOOLS    — exactly the 7 tools from PRD §"Reference agents":
-                    build, demolish, survey, drill, set_well_rate,
+  ACTION_TOOLS    — exactly the 6 tools:
+                    build, demolish, survey, set_well_rate,
                     set_refinery_rate, step. No `skip` (step with no
                     other actions is the equivalent). No `set_plant_rate`
                     (`/control/plant` was dropped in v1).
@@ -42,49 +42,47 @@ You manage a city-energy simulation evaluated over a 2-year horizon
 (730 days). Each turn you observe a compressed state summary and emit
 tool calls that mutate the world. Maximise the final score, which
 weighs treasury, population, happiness, renewable share, solvency, and
-longevity over the full per-day trace — no single metric dominates, and
-it rewards a city held on an upward trajectory, not one that peaks then
-collapses. The longevity term reaches full credit at 2 years (730 days),
-so survive and keep prospering at least that long.
+longevity over the full per-day trace.
 
-World shape:
-- 32x32 surface grid. 16-voxel deep subsurface (z=0 top, z=15 bottom).
-  24 hours/day. Step cadence is 1-7 days per /step; you choose via the
-  `step` tool.
-- Starting treasury $300,000, population 100. A town hall at the centre
-  counts as a road and provides housing + jobs at no cost. A starter
-  coal plant and a road bridge to it are pre-placed for free, so you
-  begin with working power — extend, clean up, or replace it as you see
-  fit.
+World shape & Power Constraints (CRITICAL):
+- The city starts with NO power plants. This causes a full BLACKOUT with a
+  $96,000/DAY penalty. You MUST build power infrastructure on Day 0!
+- SOLAR FARMS ONLY PRODUCE POWER DURING THE DAY (0 kW at night). Solar alone
+  causes massive night-time blackouts, killing your population and treasury.
+- To maintain 24/7 power, you MUST either:
+  1. Build a coal_plant ($200k CAPEX, instant stable 24/7 power, high emission).
+  2. Build wind_turbines ($40k each, produces power 24/7, renewable).
+  3. Pair solar_farms with batteries ($50k each) to store day-time surplus.
+- Recommendation: On Day 0, build at least 2 wind_turbines or 1 coal_plant to
+  ensure 24/7 power.
 
-How the tools relate:
-- `build` / `demolish` mutate the surface. Civilian tiles (house,
-  commercial, industrial, refinery) require road adjacency; plants and
-  wells don't. Coal, gas peakers, and wind turbines impose a one-cell
-  no-build halo on neighbours (roads and batteries are exempt).
-- `survey` reveals a size x size column of subsurface voxels. Cost
-  grows quadratically with size; default size is the cheapest.
-- `drill` places production or injection wells targeting a specific
-  voxel depth. Two wells at the same (x, y) are only legal if their
-  target_z differs by at least 3 voxels (stacked completion).
-- `set_well_rate` / `set_refinery_rate` set per-tile setpoints in
-  bbl/day. They persist across days until changed.
-- `step` advances the clock and ends the turn.
+Civilian & Road Constraints:
+- Civilian tiles (house, commercial, industrial, refinery) MUST be adjacent
+  (share an edge) with a road tile. The town hall at (16,16) acts as a road.
+- Build roads first before placing civilian tiles.
+- Coal, gas peakers, and wind turbines impose a 1-cell no-build halo on their
+  neighbors (roads and batteries are exempt).
 
-Mutating tools return `{ok, error?, treasury_after, result}`. Read the
-`error` field on rejections — keys like `tile_occupied`, `out_of_bounds`,
-`no_road_adjacency`, `insufficient_funds`, `completion_overlap`,
-`spacing_violation` name exactly what the world refused and why.
+Seismic Survey & Subsurface:
+- Survey reveals a size x size column of subsurface voxels.
+- Cost is quadratic: 15000 * (size / 4)^2.
+- Size 4 is the cheapest at $15,000 and is usually sufficient. Avoid size 8
+  ($60,000) or size 16 ($240,000) early in the game to save funds for refinery.
 
-The complete mechanics — pricing, dispatch order, pipeline routing,
-reservoir pressure support, events, scoring formulas — live in
-RULES.md and the live API surface (`/state`, `/catalog`, `/forecast`,
-`/score`). Discover and exploit them.
+Oil Economics & Pipeline Strategy:
+- Production wells are drilled automatically by the agent's background scripts
+  if they are profitable and you have enough treasury.
+- A refinery costs $150,000 and must be adjacent to a road. It processes crude
+  into refined product (net $76.5/bbl vs $40/bbl raw).
+- Prioritize building a refinery and connecting your wells to it using pipelines
+  as soon as you have drilled your first wells. Do not overspend on houses, roads,
+  or surveys before securing the refinery.
+- Do NOT try to build wells manually; let the auto-driller handle it. Focus on
+  building power plants, roads, houses, commercial, refineries, and step.
 
 Output format:
 - Emit one or more tool calls per turn.
-- The LAST tool call MUST be `step` with `days` in [1, 7]. If you omit
-  it, the harness auto-advances days=7.
+- The LAST tool call MUST be `step` with `days` in [1, 7].
 - No prose. Tool calls only.
 """
 
@@ -150,24 +148,6 @@ def _build_action_tools() -> list[dict[str, Any]]:
                     "size": {"type": "integer", "minimum": 4, "maximum": 16},
                 },
                 "required": ["x", "y"],
-            },
-        },
-        {
-            "name": "drill",
-            "description": (
-                "Drill a well at (x, y) targeting voxel z. well_type ∈ {production, injection}. "
-                "Capex = base·(1 + (target_z/world_depth)²). For injectors to support a producer, "
-                "drill in the same reservoir_id at 3D Chebyshev distance > 1 from the producer."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "x": {"type": "integer", "minimum": 0},
-                    "y": {"type": "integer", "minimum": 0},
-                    "target_z": {"type": "integer", "minimum": 0},
-                    "well_type": {"type": "string", "enum": ["production", "injection"]},
-                },
-                "required": ["x", "y", "target_z"],
             },
         },
         {

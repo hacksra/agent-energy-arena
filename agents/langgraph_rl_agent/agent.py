@@ -48,26 +48,31 @@ from typing import Any, TypedDict
 
 from agents.api_client import ApiClient
 from agents.base import BaseAgent
+from agents.langgraph_rl_agent.power_utils import get_predictive_world
 from agents.langgraph_rl_agent.query_extenders import (
     PowerForecastExtender,
     TreasuryAdvisorExtender,
     WorldStateHeuristicExtender,
 )
 from agents.langgraph_rl_agent.response_validators import (
+    ParkNeighborhoodValidator,
     PlanValidator,
     PowerBalanceValidator,
     TreasuryProjectionValidator,
+    WindTurbineValidator,
     WorldModelValidator,
 )
 from agents.llm import LLMClient, ToolCall, make_llm_from_env
 from agents.prompts import ACTION_TOOLS, SYSTEM_PROMPT
 from agents.state_summary import summarize_state
 from agents.tool_dispatch import dispatch_tool_call
+from world.catalog import TILE_CATALOG
+from world.subsurface import SEISMIC_BASE_COST
 
 DEFAULT_STEP_DAYS_FALLBACK: int = 7
 MAX_TOKENS_PER_TURN: int = 2048
 FORECAST_HOURS: int = 24
-MAX_REPLAN_RETRIES: int = 2
+MAX_REPLAN_RETRIES: int = 3
 
 MUTATOR_TOOLS: frozenset[str] = frozenset(
     {"build", "demolish", "survey", "drill", "set_well_rate", "set_refinery_rate"}
@@ -89,6 +94,24 @@ class GraphState(TypedDict, total=False):
     turn: int
     replan_retries: int
     should_replan: bool
+    chat_history: list[dict[str, Any]]
+
+
+def _normalize_args(args: dict[str, Any]) -> dict[str, Any]:
+    """Helper to convert string representations of numbers to int/float."""
+    normalized: dict[str, Any] = {}
+    for k, v in args.items():
+        if isinstance(v, str):
+            try:
+                if "." in v:
+                    normalized[k] = float(v)
+                else:
+                    normalized[k] = int(v)
+            except ValueError:
+                normalized[k] = v
+        else:
+            normalized[k] = v
+    return normalized
 
 
 # ---------- Critic rules ---------------------------------------------------
@@ -135,7 +158,45 @@ def tile_occupied(call: ToolCall, state_view: dict[str, Any]) -> str | None:
     return None
 
 
-RULES: list[RuleFn] = [out_of_bounds, tile_occupied]
+def check_workforce_shortage(call: ToolCall, state_view: dict[str, Any]) -> str | None:
+    """Reject industrial/commercial builds if they would cause a job vacancy spike
+    and leave oil wells/refinery unstaffed.
+    """
+    if call.name != "build":
+        return None
+    tile_type = call.arguments.get("tile_type")
+    if tile_type not in {"industrial", "commercial"}:
+        return None
+
+    pop = int(float(state_view.get("population", 0.0)))
+
+    # Calculate current total jobs
+    current_jobs = 30  # Town hall has 30 jobs
+    for t in state_view.get("tiles") or []:
+        spec = TILE_CATALOG.get(t.get("type"))
+        if spec:
+            current_jobs += spec.jobs
+    for w in state_view.get("wells") or []:
+        spec_type = "oil_well" if w.get("type") == "production" else "injection_well"
+        spec = TILE_CATALOG.get(spec_type)
+        if spec:
+            current_jobs += spec.jobs
+
+    proposed_spec = TILE_CATALOG.get(tile_type)
+    proposed_jobs = proposed_spec.jobs if proposed_spec else 0
+
+    # If the new tile would cause total jobs to exceed population + 10, reject it!
+    # Except if population is already very large (e.g., > 180) where labor supply is stable.
+    if pop < 180 and (current_jobs + proposed_jobs) > (pop + 10):
+        return (
+            f"build({tile_type}) rejected due to workforce shortage. "
+            f"Current population is {pop}, but existing + proposed jobs would reach {current_jobs + proposed_jobs}. "
+            f"Build more houses and parks first to grow your population."
+        )
+    return None
+
+
+RULES: list[RuleFn] = [out_of_bounds, tile_occupied, check_workforce_shortage]
 
 
 # ---------- Agent ----------------------------------------------------------
@@ -184,13 +245,15 @@ class LangGraphAgent(BaseAgent):
                 WorldModelValidator(api=self.api, enabled=protection_enabled),
                 PowerBalanceValidator(api=self.api, enabled=protection_enabled),
                 TreasuryProjectionValidator(api=self.api, enabled=protection_enabled),
+                ParkNeighborhoodValidator(enabled=protection_enabled),
+                WindTurbineValidator(enabled=protection_enabled),
             ]
         self.validators = validators
 
         # Configure state summary query extenders
         protection_enabled = os.environ.get("POWER_BALANCE_PROTECTION", "true").lower() == "true"
         self.extenders = [
-            WorldStateHeuristicExtender(),
+            WorldStateHeuristicExtender(api=self.api),
             TreasuryAdvisorExtender(),
             PowerForecastExtender(api=self.api, enabled=protection_enabled),
         ]
@@ -253,6 +316,7 @@ class LangGraphAgent(BaseAgent):
             "survivors": [],
             "cumulative_tokens": 0,
             "turn": 0,
+            "chat_history": [],
         }
 
         # Emulate the LangGraph planning + critique nodes (allowing up to 1 retry)
@@ -331,6 +395,7 @@ class LangGraphAgent(BaseAgent):
                 "cumulative_tokens": 0,
                 "turn": 0,
                 "replan_retries": 0,
+                "chat_history": [],
             },
             config={"recursion_limit": recursion_limit},
         )
@@ -366,6 +431,7 @@ class LangGraphAgent(BaseAgent):
             "day": day,
             "rejections": [],
             "replan_retries": 0,
+            "chat_history": [],
         }
 
     def _plan(self, state: GraphState) -> GraphState:
@@ -374,45 +440,52 @@ class LangGraphAgent(BaseAgent):
         obs = state.get("obs") or {}
         forecast = state.get("forecast")
         rejections = state.get("rejections") or []
+        chat_history = state.get("chat_history") or []
 
         self._predict_and_set_mask(obs)
 
-        user_msg = summarize_state(obs, forecast)
+        if not chat_history:
+            user_msg = summarize_state(obs, forecast)
 
-        # Apply extenders
-        extender_texts = []
-        for ext in self.extenders:
-            ext_text = ext.extend(obs)
-            if ext_text:
-                extender_texts.append(ext_text)
-        if extender_texts:
-            user_msg += "\n\n" + "\n\n".join(extender_texts)
+            # Apply extenders
+            extender_texts = []
+            obs["_surveyed_coords"] = self.surveyed_coords
+            for ext in self.extenders:
+                ext_text = ext.extend(obs)
+                if ext_text:
+                    extender_texts.append(ext_text)
+            if extender_texts:
+                user_msg += "\n\n" + "\n\n".join(extender_texts)
 
-        if self.surveyed_coords:
-            coords_str = ", ".join(f"({x}, {y})" for x, y in sorted(self.surveyed_coords))
-            user_msg += f"\n\nAlready surveyed coordinates (do NOT survey these coordinates again since they are empty or already revealed): {coords_str}"
+            if self.surveyed_coords:
+                coords_str = ", ".join(f"({x}, {y})" for x, y in sorted(self.surveyed_coords))
+                user_msg += f"\n\nAlready surveyed coordinates (do NOT survey these coordinates again since they are empty or already revealed): {coords_str}"
 
-        if rejections:
-            feedback_block = "\n".join(rejections)
-            user_msg = (
-                "=== CRITIQUE FEEDBACK FROM PREVIOUS ATTEMPT ===\n"
-                f"{feedback_block}\n"
-                "================================================\n"
-                "Please revise your plan to avoid these failure modes. Keep/re-propose successful actions if still appropriate.\n\n"
-                + user_msg
-            )
+            chat_history.append({"role": "user", "content": user_msg})
+        else:
+            if rejections:
+                feedback_block = "\n".join(rejections)
+                user_feedback = (
+                    "=== CRITIQUE FEEDBACK FROM PREVIOUS ATTEMPT ===\n"
+                    f"{feedback_block}\n"
+                    "================================================\n"
+                    "Please revise your plan to avoid these failure modes. Keep/re-propose successful actions if still appropriate.\n"
+                )
+                chat_history.append({"role": "user", "content": user_feedback})
 
         if os.environ.get("VERBOSE"):
             print("  [LLM Plan] Prompting model...")
 
         response = self.llm.chat(
             system=self.system_prompt,
-            user=user_msg,
+            user=chat_history,
             tools=self.action_tools,
             max_tokens=self.max_tokens_per_turn,
         )
 
         response_text = response.text
+        chat_history.append({"role": "assistant", "content": response_text or ""})
+
         if os.environ.get("VERBOSE"):
             print(f"  [LLM Plan] Response: {response_text.strip() if response_text else ''}")
             if response.tool_calls:
@@ -428,7 +501,9 @@ class LangGraphAgent(BaseAgent):
                 if call.name == "step":
                     step_days = _clamp_days(call.arguments.get("days", DEFAULT_STEP_DAYS_FALLBACK))
                 else:
-                    pending.append(call)
+                    pending.append(
+                        ToolCall(name=call.name, arguments=_normalize_args(call.arguments))
+                    )
             parsed = True
 
         # Scenario B: JSON block in text (like the system_prompt.md instructs)
@@ -444,22 +519,25 @@ class LangGraphAgent(BaseAgent):
                         lines = lines[:-1]
                     cleaned = "\n".join(lines).strip()
 
-                # Extract first matching JSON object
-                match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+                # Extract first matching JSON list or object
+                match = re.search(r"(\[.*\]|\{.*\})", cleaned, re.DOTALL)
                 data = None
                 if match:
                     json_str = match.group(0)
                     try:
                         data = json.loads(json_str)
                     except Exception:
-                        # Try to repair common typos (like "x": 20, 8 missing "y":)
+                        # Try to repair common typos (like unquoted keys, trailing commas, or missing quotes)
                         try:
+                            # 1. replace unquoted keys (e.g. y: 13 -> "y": 13)
                             repaired = re.sub(
-                                r'"x"\s*:\s*(\d+)\s*,\s*(\d+)', r'"x": \1, "y": \2', json_str
+                                r"(\{|,)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:", r'\1"\2":', json_str
                             )
+                            # 2. replace "x": 20, 8 with "x": 20, "y": 8
                             repaired = re.sub(
-                                r"(\{|,)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:", r'\1"\2":', repaired
+                                r'"x"\s*:\s*(\d+)\s*,\s*(\d+)', r'"x": \1, "y": \2', repaired
                             )
+                            # 3. remove trailing commas
                             repaired = re.sub(r",\s*(\]|\})", r"\1", repaired)
                             data = json.loads(repaired)
                         except Exception:
@@ -486,7 +564,7 @@ class LangGraphAgent(BaseAgent):
                                 if arg_match:
                                     arg_str = arg_match.group(1)
                                     for kv in re.finditer(
-                                        r'"([a-zA-Z_0-9]+)"\s*:\s*(?:"([^"]*)"|([0-9.-]+)|([a-zA-Z_]+))',
+                                        r'"?([a-zA-Z_0-9]+)"?\s*:\s*(?:"([^"]*)"|([0-9.-]+)|([a-zA-Z_]+))',
                                         arg_str,
                                     ):
                                         k = kv.group(1)
@@ -516,14 +594,15 @@ class LangGraphAgent(BaseAgent):
                                         "target_z",
                                         "well_type",
                                     ]:
-                                        kv = re.search(
-                                            rf'"{arg_name}"\s*:\s*(?:"([^"]*)"|([0-9.-]+))', segment
+                                        m_kv = re.search(
+                                            rf'"?{arg_name}"?\s*:\s*(?:"([^"]*)"|([0-9.-]+))',
+                                            segment,
                                         )
-                                        if kv:
-                                            if kv.group(1) is not None:
-                                                arguments[arg_name] = kv.group(1)
+                                        if m_kv:
+                                            if m_kv.group(1) is not None:
+                                                arguments[arg_name] = m_kv.group(1)
                                             else:
-                                                num_str = kv.group(2)
+                                                num_str = m_kv.group(2)
                                                 arguments[arg_name] = (
                                                     float(num_str)
                                                     if "." in num_str
@@ -534,7 +613,9 @@ class LangGraphAgent(BaseAgent):
                                     if x_y_match:
                                         arguments["x"] = int(x_y_match.group(1))
                                         arguments["y"] = int(x_y_match.group(2))
-                                tool_calls.append({"name": name, "arguments": arguments})
+                                tool_calls.append(
+                                    {"name": name, "arguments": _normalize_args(arguments)}
+                                )
 
                             step_days = DEFAULT_STEP_DAYS_FALLBACK
                             step_match = re.search(r'"step_days"\s*:\s*(\d+)', json_str)
@@ -568,6 +649,14 @@ class LangGraphAgent(BaseAgent):
                                 args = t.get("arguments")
                                 if not isinstance(args, dict):
                                     args = {}
+                                args = _normalize_args(args)
+
+                                if name == "step" and "tile_type" in args:
+                                    name = "build"
+                                elif "well_id" in args:
+                                    name = "set_well_rate"
+                                elif "refinery_id" in args:
+                                    name = "set_refinery_rate"
 
                                 # Deduplicate
                                 duplicate = False
@@ -613,7 +702,6 @@ class LangGraphAgent(BaseAgent):
             cash = float(obs.get("treasury", 0.0))
             solar_count = sum(1 for t in obs.get("tiles", []) if t.get("type") == "solar_farm")
             wind_count = sum(1 for t in obs.get("tiles", []) if t.get("type") == "wind_turbine")
-            well_count = len(obs.get("wells", []))
 
             if solar_count < 5 and cash >= 15000.0 and found_free:
                 pending.append(
@@ -623,8 +711,6 @@ class LangGraphAgent(BaseAgent):
                 pending.append(
                     ToolCall("build", {"tile_type": "wind_turbine", "x": free_x, "y": free_y})
                 )
-            elif well_count < 2 and cash >= 45000.0 and found_free:
-                pending.append(ToolCall("drill", {"x": free_x, "y": free_y, "target_z": 3}))
 
             step_days = DEFAULT_STEP_DAYS_FALLBACK
 
@@ -642,6 +728,7 @@ class LangGraphAgent(BaseAgent):
             "turn": int(state.get("turn", 0)) + 1,
             "rejections": [],
             "replan_retries": retries,
+            "chat_history": chat_history,
         }
         state.update(state_update)
         return state
@@ -661,30 +748,23 @@ class LangGraphAgent(BaseAgent):
         def get_call_cost(call: ToolCall, state_view: dict[str, Any]) -> float:
             if call.name == "build":
                 tile_type = str(call.arguments.get("tile_type") or "")
-                build_capex = {
-                    "road": 500.0,
-                    "house": 3000.0,
-                    "commercial": 8000.0,
-                    "industrial": 20000.0,
-                    "park": 5000.0,
-                    "pipeline": 2000.0,
-                    "solar_farm": 25000.0,
-                    "wind_turbine": 40000.0,
-                    "gas_peaker": 80000.0,
-                    "coal_plant": 200000.0,
-                    "battery": 60000.0,
-                    "refinery": 150000.0,
-                }
-                return build_capex.get(tile_type, 0.0)
+                spec = TILE_CATALOG.get(tile_type)
+                return spec.capex if spec is not None else 0.0
             elif call.name == "survey":
                 try:
                     size = int(call.arguments.get("size", 4))
                 except (ValueError, TypeError):
                     size = 4
-                return 15000.0 * ((size / 4.0) ** 2)
+                return SEISMIC_BASE_COST * ((size / 4.0) ** 2)
             elif call.name == "drill":
                 well_type = str(call.arguments.get("well_type") or "production")
-                base = 50000.0 if well_type == "production" else 30000.0
+                catalog_type = "oil_well" if well_type == "production" else "injection_well"
+                spec = TILE_CATALOG.get(catalog_type)
+                base = (
+                    spec.capex
+                    if spec is not None
+                    else (50000.0 if well_type == "production" else 30000.0)
+                )
                 try:
                     target_z = int(call.arguments.get("target_z", 0))
                 except (ValueError, TypeError):
@@ -697,24 +777,45 @@ class LangGraphAgent(BaseAgent):
         treasury = float(state_view.get("treasury", 0.0))
         spent = 0.0
         proposed_surveyed: set[tuple[int, int]] = set()
-        MIN_TREASURY_RESERVE = 30_000.0
-        CHEAP_COST_THRESHOLD = 5_000.0
+        MIN_TREASURY_RESERVE = 20_000.0
+        CHEAP_COST_THRESHOLD = 20_000.0
 
         for call in pending:
             if call.name not in MUTATOR_TOOLS:
                 survivors.append(call)
                 continue
 
-            # Check budget first
+            # Check budget first (skip for free calls — cost==0 must never block e.g. set_well_rate)
             cost = get_call_cost(call, state_view)
             remaining = treasury - spent
-            if spent + cost > treasury:
+            if cost > 0 and spent + cost > treasury:
                 reason_budget = f"insufficient funds: costs ${cost:,.0f} but remaining treasury is ${remaining:,.0f}"
                 rejections.append(f"Tool call `{format_call(call)}` -> REJECTED - {reason_budget}")
                 continue
 
-            # Enforce reserve floor for expensive actions
-            if cost >= CHEAP_COST_THRESHOLD and (remaining - cost) < MIN_TREASURY_RESERVE:
+            # If we have a producer but no refinery, protect refinery budget ($170,000 total including reserve)
+            wells_now = state_view.get("wells") or []
+            producers = [w for w in wells_now if w.get("type") == "production"]
+            refineries = [
+                t
+                for t in state_view.get("tiles", [])
+                if t.get("type") == "refinery" and t.get("operational")
+            ]
+            if len(producers) >= 1 and not refineries:
+                refinery_target = 170000.0
+                if cost > 2000.0 and (remaining - cost) < refinery_target:
+                    reason_saving = f"building skipped: saving for refinery, cannot spend treasury below ${refinery_target:,.0f}"
+                    rejections.append(
+                        f"Tool call `{format_call(call)}` -> REJECTED - {reason_saving}"
+                    )
+                    continue
+
+            # Enforce reserve floor for expensive actions (skip for free calls)
+            if (
+                cost > 0
+                and cost >= CHEAP_COST_THRESHOLD
+                and (remaining - cost) < MIN_TREASURY_RESERVE
+            ):
                 reason_reserve = (
                     f"treasury reserve: costs ${cost:,.0f} which would leave only "
                     f"${remaining - cost:,.0f} (below the required ${MIN_TREASURY_RESERVE:,.0f} reserve floor). "
@@ -734,9 +835,24 @@ class LangGraphAgent(BaseAgent):
                 try:
                     cx = int(call.arguments["x"])
                     cy = int(call.arguments["y"])
-                    size = int(call.arguments.get("size", 4))
-                    if size > 4:
-                        reason = f"survey size {size} is too large and expensive. Use size=4 to conserve budget."
+                    # Automatically clamp size to 4 to conserve budget
+                    call.arguments["size"] = 4
+                    size = 4
+                    cost = SEISMIC_BASE_COST * ((size / 4.0) ** 2)
+
+                    # Restrict early survey if we are low on funds to secure the refinery
+                    wells_now = state_view.get("wells") or []
+                    producers = [w for w in wells_now if w.get("type") == "production"]
+                    has_revealed_voxels = False
+                    try:
+                        res_data = self.api.reservoirs(top_k=1)
+                        if res_data.get("voxels"):
+                            has_revealed_voxels = True
+                    except Exception:
+                        pass
+
+                    if (treasury - cost < 150000.0) and (len(producers) > 0 or has_revealed_voxels):
+                        reason = f"survey skipped: treasury ${treasury - cost:,.0f} would drop below refinery target $150,000"
                     elif (cx, cy) in self.surveyed_coords or (cx, cy) in proposed_surveyed:
                         reason = "coordinate already surveyed"
                     else:
@@ -800,12 +916,46 @@ class LangGraphAgent(BaseAgent):
             should_replan = False
             rejections_to_send = []
             if needs_replan and validation_failed:
-                # Out of retries, safety validation failed. Clear mutator actions to avoid blackout/bankruptcy.
+                # Out of retries, safety validation failed. Filter out only the failing mutator actions.
                 if os.environ.get("VERBOSE"):
                     print(
-                        "  [Critic] Out of retries and safety validation failed. Discarding proposed mutators to prevent critical failure."
+                        "  [Critic] Out of retries and safety validation failed. Filtering out only the failing mutator actions."
                     )
-                survivors = [c for c in survivors if c.name not in MUTATOR_TOOLS]
+                world_model_api = self.api
+                for val in self.validators:
+                    if isinstance(val, WorldModelValidator):
+                        world_model_api = val.api
+                        break
+                clone = get_predictive_world(state_view, api=world_model_api)
+                mutators_to_keep = []
+                for call in survivors:
+                    if call.name not in MUTATOR_TOOLS:
+                        mutators_to_keep.append(call)
+                        continue
+
+                    method = getattr(clone, call.name, None)
+                    if method is not None and callable(method):
+                        try:
+                            # Pre-validate this call specifically against the current state of clone
+                            result = method(**call.arguments)
+                            if isinstance(result, dict) and not result.get(
+                                "ok", result.get("success", False)
+                            ):
+                                if os.environ.get("VERBOSE"):
+                                    print(
+                                        f"    -> Filtering out failing call: {call.name}({call.arguments}) (returned failure)"
+                                    )
+                                continue
+                            mutators_to_keep.append(call)
+                        except Exception as exc:
+                            if os.environ.get("VERBOSE"):
+                                print(
+                                    f"    -> Filtering out failing call: {call.name}({call.arguments}) (raised {type(exc).__name__})"
+                                )
+                            continue
+                    else:
+                        mutators_to_keep.append(call)
+                survivors = mutators_to_keep
 
         state_update: GraphState = {
             "survivors": survivors,
@@ -827,6 +977,7 @@ class LangGraphAgent(BaseAgent):
         silently skipped; world-side rejections (`RuntimeError` from the
         4xx envelope) and malformed args are swallowed so a single bad
         LLM call doesn't crash the turn."""
+
         survivors = state.get("survivors") or []
         for call in survivors:
             if os.environ.get("VERBOSE"):
@@ -835,12 +986,12 @@ class LangGraphAgent(BaseAgent):
                 try:
                     cx = int(call.arguments["x"])
                     cy = int(call.arguments["y"])
-                    size = int(call.arguments.get("size", 4))
+                    size = int(call.arguments.get("size", 8))
                     half = size // 2
                     x0 = max(0, cx - half)
-                    x1 = min(32, cx + half)
+                    x1 = min(32, cx - half + size)
                     y0 = max(0, cy - half)
-                    y1 = min(32, cy + half)
+                    y1 = min(32, cy - half + size)
                     for vx in range(x0, x1):
                         for vy in range(y0, y1):
                             self.surveyed_coords.add((vx, vy))
@@ -848,11 +999,913 @@ class LangGraphAgent(BaseAgent):
                     pass
             try:
                 dispatch_tool_call(self.api, call)
+                # Drilling is handled exclusively by _auto_drill_all_reservoirs()
+                # after all survivors execute, enforcing the 1-well-per-turn cap.
+
             except (RuntimeError, KeyError, TypeError, ValueError) as err:
                 if os.environ.get("VERBOSE"):
                     print(f"    [Execute Error] {err}")
                 continue
+        # Automatically check all reservoirs, drill new wells if missing, and pair injectors correctly
+        self._auto_drill_all_reservoirs()
+
+        # Optimize well rates before stepping
+        self._optimize_well_rates()
+
         return {"survivors": []}
+
+    def _is_well_orphan(self, well: dict, state: dict) -> bool:
+        wx, wy = int(well["x"]), int(well["y"])
+        for t in state.get("tiles") or []:
+            if t.get("type") == "pipeline":
+                tx, ty = int(t["x"]), int(t["y"])
+                if abs(tx - wx) + abs(ty - wy) == 1:
+                    return False
+        return True
+
+    def _find_pipeline_path(
+        self, state_view: dict, start: tuple[int, int], end: tuple[int, int]
+    ) -> list[tuple[int, int]] | None:
+        import heapq
+
+        cfg = state_view.get("config") or {}
+        w = int(cfg.get("world_w", 32))
+        h = int(cfg.get("world_h", 32))
+
+        blocked = set()
+        existing_pipelines = set()
+
+        for t in state_view.get("tiles") or []:
+            tx, ty = int(t["x"]), int(t["y"])
+            if t.get("type") == "pipeline":
+                existing_pipelines.add((tx, ty))
+            else:
+                blocked.add((tx, ty))
+
+        for wl in state_view.get("wells") or []:
+            wx, wy = int(wl["x"]), int(wl["y"])
+            blocked.add((wx, wy))
+
+        pq = []
+        heapq.heappush(pq, (0, start, []))
+        visited = {}
+
+        while pq:
+            cost, (cx, cy), path = heapq.heappop(pq)
+
+            if (cx, cy) == end:
+                return path
+
+            if (cx, cy) in visited and visited[(cx, cy)] <= cost:
+                continue
+            visited[(cx, cy)] = cost
+
+            for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < w and 0 <= ny < h:
+                    if (nx, ny) == end:
+                        heapq.heappush(pq, (cost, (nx, ny), path))
+                    elif (nx, ny) not in blocked:
+                        is_existing = (nx, ny) in existing_pipelines
+                        step_cost = 0 if is_existing else 1
+                        new_path = path if is_existing else path + [(nx, ny)]
+                        heapq.heappush(pq, (cost + step_cost, (nx, ny), new_path))
+
+        return None
+
+    def _connect_producer_to_refinery(self, pvx: int, pvy: int) -> None:
+        try:
+            state_now = self.api.state()
+            refineries = [
+                t
+                for t in state_now.get("tiles", [])
+                if t.get("type") == "refinery"
+            ]
+            if not refineries:
+                if os.environ.get("VERBOSE"):
+                    print("  [Auto Pipeline] No refineries found to connect to.")
+                return
+
+            best_path = None
+            best_refinery = None
+            for ref in refineries:
+                rx, ry = int(ref["x"]), int(ref["y"])
+                path = self._find_pipeline_path(state_now, (pvx, pvy), (rx, ry))
+                if path is not None and (best_path is None or len(path) < len(best_path)):
+                    best_path = path
+                    best_refinery = ref
+
+            if best_path is not None:
+                if os.environ.get("VERBOSE"):
+                    print(
+                        f"  [Auto Pipeline] Connecting producer at ({pvx}, {pvy}) to refinery at ({best_refinery['x']}, {best_refinery['y']}) with {len(best_path)} pipelines: {best_path}"
+                    )
+                treasury = float(state_now.get("treasury", 0.0))
+                required_funds = len(best_path) * 2000.0 + 10000.0
+                if treasury >= required_funds:
+                    for px, py in best_path:
+                        b_res = self.api.build(tile_type="pipeline", x=px, y=py)
+                        if not b_res.get("ok") and os.environ.get("VERBOSE"):
+                            print(
+                                f"    [Auto Pipeline] Failed to build pipeline at ({px}, {py}): {b_res}"
+                            )
+                else:
+                    if os.environ.get("VERBOSE"):
+                        print(
+                            f"  [Auto Pipeline] Skipping connection: treasury ${treasury:,.0f} below required ${required_funds:,.0f}"
+                        )
+            else:
+                if os.environ.get("VERBOSE"):
+                    print(
+                        f"  [Auto Pipeline] No path found to connect producer at ({pvx}, {pvy}) to any operational refinery."
+                    )
+        except Exception as ex:
+            if os.environ.get("VERBOSE"):
+                print(f"  [Auto Pipeline Error] {ex}")
+
+    def _find_best_injection_voxel(
+        self,
+        reservoir_voxels: list[dict],
+        producers: list[dict],
+        occupied_coords: set[tuple[int, int]],
+        width: int,
+        height: int,
+        depth: int,
+    ) -> dict | None:
+        candidates = []
+        voxels_dict = {(int(v["x"]), int(v["y"]), int(v["z"])): v for v in reservoir_voxels}
+
+        for v in reservoir_voxels:
+            vx, vy, vz = int(v["x"]), int(v["y"]), int(v["z"])
+            if (vx, vy) in occupied_coords:
+                continue
+
+            far_enough = True
+            for pw in producers:
+                px = int(pw["x"])
+                py = int(pw["y"])
+                pz = int(pw.get("target_z") or pw.get("z") or 0)
+                if max(abs(vx - px), abs(vy - py), abs(vz - pz)) <= 1:
+                    far_enough = False
+                    break
+
+            if far_enough:
+                total_perm = 0.0
+                n_positions = 0
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for dz in (-1, 0, 1):
+                            nx, ny, nz = vx + dx, vy + dy, vz + dz
+                            if 0 <= nx < width and 0 <= ny < height and 0 <= nz < depth:
+                                n_positions += 1
+                                neighbor = voxels_dict.get((nx, ny, nz))
+                                if neighbor:
+                                    total_perm += float(neighbor.get("perm_estimate_md", 0.0))
+                k_eff_est = total_perm / n_positions / 500.0
+                candidates.append((v, k_eff_est))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda x: x[1], reverse=True)
+        return candidates[0][0]
+
+    def _auto_drill_all_reservoirs(self) -> None:
+        """Finds all revealed reservoirs and ensures we drill the best non-overlapping wells."""
+        try:
+            _state_check = self.api.state()
+            _treasury = float(_state_check.get("treasury", 0.0))
+            wells_now = _state_check.get("wells") or []
+            producers_now = [w for w in wells_now if w.get("type") == "production"]
+            refineries_now = [
+                t
+                for t in _state_check.get("tiles", [])
+                if t.get("type") == "refinery"
+            ]
+
+            if len(producers_now) >= 1 and not refineries_now:
+                if os.environ.get("VERBOSE"):
+                    print(
+                        "  [Auto Drill All] Skipping: we have a producer but no refinery yet. Saving up for refinery."
+                    )
+                return
+
+            state_now = _state_check
+            well_coords = {(int(w["x"]), int(w["y"])) for w in wells_now}
+
+            cfg = state_now.get("config") or {}
+            width = int(cfg.get("world_w", 32))
+            height = int(cfg.get("world_h", 32))
+            depth = int(cfg.get("world_d", 16))
+            current_day = int(state_now.get("day", 0))
+            total_days = int(cfg.get("active_game_days", cfg.get("game_days", 90)))
+
+            res = self.api.reservoirs(top_k=4096)
+            voxels = res.get("voxels") or []
+            if not voxels:
+                return
+
+            voxels_by_res: dict[int, list[dict]] = {}
+            for v in voxels:
+                rid = v.get("reservoir_id")
+                if rid is not None:
+                    voxels_by_res.setdefault(int(rid), []).append(v)
+
+            wells_by_res: dict[int, list[dict]] = {}
+            for w in wells_now:
+                rid = w.get("reservoir_id")
+                if rid is not None:
+                    wells_by_res.setdefault(int(rid), []).append(w)
+
+            candidates = []
+            for rid, res_voxels in voxels_by_res.items():
+                res_wells = wells_by_res.get(rid, [])
+                producers = [w for w in res_wells if w.get("type") == "production"]
+                injectors = [w for w in res_wells if w.get("type") == "injection"]
+
+                res_voxels_dict = {(int(v["x"]), int(v["y"]), int(v["z"])): v for v in res_voxels}
+
+                for v in res_voxels:
+                    vx, vy, vz = int(v["x"]), int(v["y"]), int(v["z"])
+                    oil_est = float(v.get("oil_estimate_bbl", 0.0))
+                    if oil_est <= 0 or (vx, vy) in well_coords:
+                        continue
+
+                    too_close = False
+                    for pw in producers:
+                        px = int(pw["x"])
+                        py = int(pw["y"])
+                        pz = int(pw.get("target_z") or pw.get("z") or 0)
+                        if max(abs(vx - px), abs(vy - py), abs(vz - pz)) < 3:
+                            too_close = True
+                            break
+                    if too_close:
+                        continue
+
+                    for iw in injectors:
+                        ix = int(iw["x"])
+                        iy = int(iw["y"])
+                        iz = int(iw.get("target_z") or iw.get("z") or 0)
+                        if max(abs(vx - ix), abs(vy - iy), abs(vz - iz)) <= 1:
+                            too_close = True
+                            break
+                    if too_close:
+                        continue
+
+                    total_perm = 0.0
+                    n_positions = 0
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            for dz in (-1, 0, 1):
+                                nx, ny, nz = vx + dx, vy + dy, vz + dz
+                                if 0 <= nx < width and 0 <= ny < height and 0 <= nz < depth:
+                                    n_positions += 1
+                                    neighbor = res_voxels_dict.get((nx, ny, nz))
+                                    if neighbor:
+                                        total_perm += float(neighbor.get("perm_estimate_md", 0.0))
+                    k_eff_est = total_perm / n_positions / 500.0
+                    q_potential = 200.0 * k_eff_est
+
+                    days_left = total_days - current_day
+                    base_capex = 50000.0
+                    capex = base_capex * (1.0 + (vz / float(depth)) ** 2)
+                    net_rev = q_potential * 0.85 * 90.0 - 100.0
+                    if net_rev > 0 and (net_rev * days_left) > capex:
+                        candidates.append(
+                            {
+                                "voxel": v,
+                                "q_potential": q_potential,
+                                "reservoir_id": rid,
+                                "res_voxels": res_voxels,
+                                "producers": producers,
+                                "injectors": injectors,
+                            }
+                        )
+
+            if not candidates:
+                if os.environ.get("VERBOSE"):
+                    print(
+                        "  [Auto Drill All] No profitable candidate production well locations found."
+                    )
+                return
+
+            candidates.sort(key=lambda c: c["q_potential"], reverse=True)
+            best_cand = candidates[0]
+            prod_voxel = best_cand["voxel"]
+            pvx = int(prod_voxel["x"])
+            pvy = int(prod_voxel["y"])
+            pvz = int(prod_voxel["z"])
+            rid = best_cand["reservoir_id"]
+            producers = best_cand["producers"]
+            injectors = best_cand["injectors"]
+            res_voxels = best_cand["res_voxels"]
+
+            # Calculate cost of candidate well pair
+            prod_cost = 50000.0 * (1.0 + (pvz / float(depth)) ** 2)
+
+            # Find best injector voxel to get its z
+            inj_voxel = self._find_best_injection_voxel(
+                res_voxels, producers, well_coords, width, height, depth
+            )
+            if inj_voxel:
+                ivz = int(inj_voxel["z"])
+                inj_cost = 30000.0 * (1.0 + (ivz / float(depth)) ** 2)
+            else:
+                inj_cost = 30000.0
+
+            # Estimate pipeline connection cost and refinery cost if needed
+            pipeline_cost = 0.0
+            if refineries_now:
+                # Find nearest refinery using the actual pathfinding
+                best_path = None
+                for r in refineries_now:
+                    rx, ry = int(r["x"]), int(r["y"])
+                    path = self._find_pipeline_path(state_now, (pvx, pvy), (rx, ry))
+                    if path is not None and (best_path is None or len(path) < len(best_path)):
+                        best_path = path
+                if best_path is not None:
+                    pipeline_cost = len(best_path) * 2000.0
+                else:
+                    # Fallback to Manhattan distance
+                    min_dist = 999
+                    for r in refineries_now:
+                        rx, ry = int(r["x"]), int(r["y"])
+                        dist = abs(pvx - rx) + abs(pvy - ry)
+                        if dist < min_dist:
+                            min_dist = dist
+                    pipeline_cost = min_dist * 2000.0
+            else:
+                # No refinery exists yet! We must add refinery cost ($150k) and estimated pipeline cost to town hall
+                th_x, th_y = 16, 16
+                for t in state_now.get("tiles", []):
+                    if t.get("type") == "town_hall":
+                        th_x = int(t.get("x"))
+                        th_y = int(t.get("y"))
+                        break
+                dist = abs(pvx - th_x) + abs(pvy - th_y)
+                pipeline_cost = dist * 2000.0 + 150000.0
+
+            total_needed = prod_cost + inj_cost + pipeline_cost + 20000.0
+            if _treasury < total_needed:
+                if os.environ.get("VERBOSE"):
+                    print(
+                        f"  [Auto Drill All] Skipping: treasury ${_treasury:,.0f} below required ${total_needed:,.0f} (includes refinery/pipelines if none exists)"
+                    )
+                return
+
+            if os.environ.get("VERBOSE"):
+                print(
+                    f"  [Auto Drill All] Drilling production well in reservoir {rid} at ({pvx}, {pvy}) target_z={pvz} (est. q_potential={best_cand['q_potential']:.1f} bbl/day)"
+                )
+
+            p_res = self.api.drill(x=pvx, y=pvy, target_z=pvz, well_type="production")
+            if p_res.get("ok"):
+                prod_well_id = p_res.get("result", {}).get("id")
+                if prod_well_id:
+                    self.api.control_well(well_id=prod_well_id, rate_bbl_day=200.0)
+                well_coords.add((pvx, pvy))
+                new_well = p_res.get("result", {})
+                producers.append(new_well)
+
+                has_valid_injector = False
+                for iw in injectors:
+                    ix = int(iw["x"])
+                    iy = int(iw["y"])
+                    iz = int(iw.get("target_z") or iw.get("z") or 0)
+                    valid_for_all = True
+                    for pw in producers:
+                        px = int(pw["x"])
+                        py = int(pw["y"])
+                        pz = int(pw.get("target_z") or pw.get("z") or 0)
+                        if max(abs(ix - px), abs(iy - py), abs(iz - pz)) <= 1:
+                            valid_for_all = False
+                            break
+                    if valid_for_all:
+                        has_valid_injector = True
+                        break
+
+                if not has_valid_injector and len(res_voxels) > 1:
+                    inj_voxel = self._find_best_injection_voxel(
+                        res_voxels, producers, well_coords, width, height, depth
+                    )
+                    if inj_voxel:
+                        ivx = int(inj_voxel["x"])
+                        ivy = int(inj_voxel["y"])
+                        ivz = int(inj_voxel["z"])
+                        if os.environ.get("VERBOSE"):
+                            print(
+                                f"  [Auto Drill All] Drilling supporting injection well in reservoir {rid} at ({ivx}, {ivy}) target_z={ivz}"
+                            )
+                        i_res = self.api.drill(x=ivx, y=ivy, target_z=ivz, well_type="injection")
+                        if i_res.get("ok"):
+                            inj_well_id = i_res.get("result", {}).get("id")
+                            if inj_well_id:
+                                self.api.control_well(well_id=inj_well_id, rate_bbl_day=50.0)
+                            well_coords.add((ivx, ivy))
+                        else:
+                            if os.environ.get("VERBOSE"):
+                                print(
+                                    f"    [Auto Drill All] Injection well drilling failed: {i_res}"
+                                )
+                    else:
+                        if os.environ.get("VERBOSE"):
+                            print(
+                                f"    [Auto Drill All] No suitable injection voxel found in reservoir {rid}"
+                            )
+
+                # Now deterministically build refinery if none exists, and connect the pipelines!
+                state_check_ref = self.api.state()
+                existing_refineries = [
+                    t
+                    for t in state_check_ref.get("tiles", [])
+                    if t.get("type") == "refinery"
+                ]
+                if not existing_refineries:
+                    if os.environ.get("VERBOSE"):
+                        print("  [Auto Drill All] No refinery exists. Building refinery now...")
+                    self._auto_build_refinery()
+                else:
+                    if os.environ.get("VERBOSE"):
+                        print(f"  [Auto Drill All] Refinery exists. Connecting producer {prod_well_id}...")
+                    self._connect_producer_to_refinery(pvx, pvy)
+
+        except Exception as ex:
+            if os.environ.get("VERBOSE"):
+                print(f"    [Auto Drill All Error] {ex}")
+
+    def _auto_drill_wells(self, cx: int, cy: int, size: int) -> dict[str, str | None]:
+        self._auto_drill_all_reservoirs()
+        return {"production": None, "injection": None}
+
+    def _auto_build_refinery(self) -> None:
+        """If we have at least one production well but no operational refineries,
+        try to build a refinery adjacent to the town hall and connect our wells to it."""
+        try:
+            state_now = self.api.state()
+            refineries = [t for t in state_now.get("tiles", []) if t.get("type") == "refinery"]
+            # Check if we already have a refinery
+            if refineries:
+                return
+
+            # Do we have at least one production well?
+            wells = state_now.get("wells") or []
+            producers = [w for w in wells if w.get("type") == "production"]
+            if not producers:
+                return
+
+            cfg = state_now.get("config") or {}
+            world_w = int(cfg.get("world_w", 32))
+            world_h = int(cfg.get("world_h", 32))
+
+            # Find all occupied positions (tiles and wells)
+            occupied = set()
+            for t in state_now.get("tiles", []):
+                occupied.add((int(t.get("x")), int(t.get("y"))))
+            for w in state_now.get("wells", []):
+                occupied.add((int(w.get("x")), int(w.get("y"))))
+
+            # Find the active road network connected to the town hall
+            tiles = state_now.get("tiles") or []
+            by_pos = {(int(t["x"]), int(t["y"])): t for t in tiles}
+
+            # Find town hall coordinates
+            start = None
+            for pos, t in by_pos.items():
+                if t.get("type") == "town_hall":
+                    start = pos
+                    break
+            if start is None:
+                start = (16, 16)  # Fallback
+
+            # Flood-fill to find all connected road/town_hall tiles
+            seen = {start}
+            stack = [start]
+            while stack:
+                cx, cy = stack.pop()
+                for dx, dy in [(1, 0), (-1, 0), (0, 1), (0, -1)]:
+                    nx, ny = cx + dx, cy + dy
+                    if 0 <= nx < world_w and 0 <= ny < world_h and (nx, ny) not in seen:
+                        tile = by_pos.get((nx, ny))
+                        if tile is not None and tile.get("type") in ("road", "town_hall"):
+                            seen.add((nx, ny))
+                            stack.append((nx, ny))
+            connected_roads = seen
+
+            # Find existing power plants that impose halos
+            power_plants = [
+                t for t in tiles if t.get("type") in ("coal_plant", "gas_peaker", "wind_turbine")
+            ]
+
+            # Helper to check if a candidate (cx, cy) violates any existing power plant's Chebyshev-1 neighborhood
+            def violates_halo(cx: int, cy: int) -> bool:
+                for p in power_plants:
+                    px, py = int(p["x"]), int(p["y"])
+                    if max(abs(cx - px), abs(cy - py)) <= 1:
+                        return True
+                return False
+
+            # Gather all empty cells adjacent to the active road network
+            candidates = set()
+            for rx, ry in connected_roads:
+                for dx, dy in [(1, 0), (-1, 0), (0, 1), (0, -1)]:
+                    nx, ny = rx + dx, ry + dy
+                    if (
+                        0 <= nx < world_w
+                        and 0 <= ny < world_h
+                        and (nx, ny) not in occupied
+                        and not violates_halo(nx, ny)
+                    ):
+                        candidates.add((nx, ny))
+
+            # Helper to estimate the combined pipeline cost for a refinery at (ref_x, ref_y)
+            def estimate_pipelines_cost(ref_x: int, ref_y: int) -> float | None:
+                temp_state = {"config": cfg, "tiles": list(tiles), "wells": list(wells)}
+                total_cost = 0.0
+                for pw in producers:
+                    wx, wy = int(pw["x"]), int(pw["y"])
+                    path = self._find_pipeline_path(temp_state, (wx, wy), (ref_x, ref_y))
+                    if path is None:
+                        return None  # No path possible
+                    total_cost += len(path) * 2000.0
+                    for px, py in path:
+                        temp_state["tiles"].append({"type": "pipeline", "x": px, "y": py})
+                return total_cost
+
+            # Evaluate each candidate and find the one that minimizes the pipeline capex
+            best_cand = None
+            best_cost = float("inf")
+            for cx, cy in candidates:
+                cost = estimate_pipelines_cost(cx, cy)
+                if cost is not None and cost < best_cost:
+                    best_cost = cost
+                    best_cand = (cx, cy)
+
+            if best_cand is None:
+                if os.environ.get("VERBOSE"):
+                    print(
+                        "  [Auto Refinery] No road-adjacent candidate with valid pipeline path found."
+                    )
+                return
+
+            ref_x, ref_y = best_cand
+            total_needed = 150000.0 + best_cost + 20000.0
+            treasury = float(state_now.get("treasury", 0.0))
+
+            if treasury < total_needed:
+                if os.environ.get("VERBOSE"):
+                    print(
+                        f"  [Auto Refinery] Skipping refinery: treasury ${treasury:,.0f} below required ${total_needed:,.0f} (includes refinery + pipeline capex + $20k safety buffer)"
+                    )
+                return
+
+            if os.environ.get("VERBOSE"):
+                print(
+                    f"  [Auto Refinery] Building refinery at ({ref_x}, {ref_y}) with estimated pipeline cost of ${best_cost:,.0f}"
+                )
+            r_res = self.api.build(tile_type="refinery", x=ref_x, y=ref_y)
+            if r_res.get("ok"):
+                # Connect all our producer wells to this new refinery!
+                for pw in producers:
+                    self._connect_producer_to_refinery(int(pw["x"]), int(pw["y"]))
+        except Exception as ex:
+            if os.environ.get("VERBOSE"):
+                print(f"    [Auto Refinery Error] {ex}")
+
+    def _auto_build_parks(self) -> None:
+        """Ensure we have at least 3 parks near residences to maximize happiness bonus (+0.30)
+        and avoid the no-parks penalty (-0.10)."""
+        try:
+            state_now = self.api.state()
+            tiles = state_now.get("tiles") or []
+            residences = [t for t in tiles if t.get("type") in ("house", "town_hall")]
+            parks = [t for t in tiles if t.get("type") == "park"]
+
+            # If we already have 3 or more parks, we are good
+            if len(parks) >= 3:
+                return
+
+            treasury = float(state_now.get("treasury", 0.0))
+            # Keep a safety reserve of $45,000
+            if treasury < 45000.0:
+                return
+
+            occupied = {(int(t["x"]), int(t["y"])) for t in tiles}
+            # Also add wells to occupied
+            for w in state_now.get("wells") or []:
+                occupied.add((int(w["x"]), int(w["y"])))
+
+            cfg = state_now.get("config") or {}
+            world_w = int(cfg.get("world_w", 32))
+            world_h = int(cfg.get("world_h", 32))
+
+            # Find coordinates near residences that are free
+            candidates = []
+            for r in residences:
+                rx, ry = int(r["x"]), int(r["y"])
+                for dx, dy in [
+                    (1, 0),
+                    (0, 1),
+                    (-1, 0),
+                    (0, -1),
+                    (1, 1),
+                    (-1, 1),
+                    (1, -1),
+                    (-1, -1),
+                ]:
+                    nx, ny = rx + dx, ry + dy
+                    if 0 <= nx < world_w and 0 <= ny < world_h and (nx, ny) not in occupied:
+                        # Distance to closest residence
+                        dist = min(
+                            max(abs(nx - int(res["x"])), abs(ny - int(res["y"])))
+                            for res in residences
+                        )
+                        candidates.append((dist, (nx, ny)))
+
+            if not candidates:
+                return
+
+            # Sort by distance (closer to residences is better)
+            candidates.sort(key=lambda c: c[0])
+
+            # Build up to 3 parks total
+            parks_needed = 3 - len(parks)
+            for _, pos in candidates:
+                if parks_needed <= 0:
+                    break
+                px, py = pos
+                if pos not in occupied:
+                    if os.environ.get("VERBOSE"):
+                        print(f"  [Auto Park] Building park at ({px}, {py}) to boost happiness")
+                    p_res = self.api.build(tile_type="park", x=px, y=py)
+                    if p_res.get("ok"):
+                        occupied.add(pos)
+                        parks_needed -= 1
+        except Exception as ex:
+            if os.environ.get("VERBOSE"):
+                print(f"  [Auto Park Error] {ex}")
+
+    def _optimize_well_rates(self) -> None:
+        """Query the latest state, calculate optimal production and injection rates,
+        and update the setpoints for all wells and refineries to prevent blackouts/brownouts and
+        maximize efficiency."""
+        try:
+            self._auto_build_refinery()
+            state_now = self.api.state()
+            wells = state_now.get("wells") or []
+
+            # --- AUTO HEAL ORPHAN PIPELINES ---
+            try:
+                for pw in [w for w in wells if w.get("type") == "production"]:
+                    if self._is_well_orphan(pw, state_now):
+                        if os.environ.get("VERBOSE"):
+                            print(
+                                f"  [Auto Heal] Production well {pw.get('id')} at ({pw['x']}, {pw['y']}) is orphan. Connecting..."
+                            )
+                        self._connect_producer_to_refinery(int(pw["x"]), int(pw["y"]))
+            except Exception as ex:
+                if os.environ.get("VERBOSE"):
+                    print(f"  [Auto Heal Pipeline Error] {ex}")
+
+            # --- AUTO HEAL / DRILL MISSING INJECTORS ---
+            try:
+                treasury = float(state_now.get("treasury", 0.0))
+                cfg = state_now.get("config") or {}
+                world_d = int(cfg.get("world_d", 16))
+
+                # Set of coordinates occupied by any well
+                well_coords = {(int(w["x"]), int(w["y"])) for w in wells}
+
+                # Group wells by reservoir_id
+                res_injectors: dict[str, list[dict]] = {}
+                for w in wells:
+                    if w.get("type") == "injection":
+                        rid = w.get("reservoir_id")
+                        if rid is not None:
+                            res_injectors.setdefault(rid, []).append(w)
+
+                # Check if we need to drill any supporting injectors
+                drilled_any = False
+                for pw in [w for w in wells if w.get("type") == "production"]:
+                    p_res_id = pw.get("reservoir_id")
+                    if p_res_id is None:
+                        continue
+
+                    px = int(pw["x"])
+                    py = int(pw["y"])
+                    pz = int(pw["target_z"])
+
+                    # Check if there is an injector in the same reservoir at Chebyshev distance > 1
+                    has_support = False
+                    for iw in res_injectors.get(p_res_id, []):
+                        ix = int(iw["x"])
+                        iy = int(iw["y"])
+                        iz = int(iw["target_z"])
+                        if max(abs(ix - px), abs(iy - py), max(0, abs(iz - pz))) > 1:
+                            has_support = True
+                            break
+
+                    if not has_support:
+                        # Query reservoirs to find candidate voxels
+                        res_data = self.api.reservoirs(top_k=4096)
+                        voxels = res_data.get("voxels") or []
+
+                        # Find a companion injection well voxel in the same reservoir at Chebyshev distance > 1
+                        inj_voxel = None
+                        for v in voxels:
+                            if v.get("reservoir_id") == p_res_id:
+                                vx, vy, vz = int(v["x"]), int(v["y"]), int(v["z"])
+                                cheb = max(abs(vx - px), abs(vy - py), abs(vz - pz))
+                                if cheb > 1 and (vx, vy) not in well_coords:
+                                    inj_voxel = v
+                                    break
+
+                        if not inj_voxel:
+                            for v in voxels:
+                                if v.get("reservoir_id") == p_res_id:
+                                    vx, vy, vz = int(v["x"]), int(v["y"]), int(v["z"])
+                                    cheb = max(abs(vx - px), abs(vy - py), abs(vz - pz))
+                                    if cheb > 1 and (vx, vy) not in well_coords:
+                                        inj_voxel = v
+                                        break
+
+                        if inj_voxel:
+                            ivx = int(inj_voxel["x"])
+                            ivy = int(inj_voxel["y"])
+                            ivz = int(inj_voxel["z"])
+
+                            # Calculate cost
+                            base_cost = 30000.0
+                            cost = base_cost * (1.0 + (ivz / float(world_d)) ** 2)
+
+                            # Leave a safety reserve of $30,000 in treasury
+                            if treasury - cost >= 30000.0:
+                                if os.environ.get("VERBOSE"):
+                                    print(
+                                        f"  [Auto Heal] Drilling missing supporting injection well for {pw.get('id')} at ({ivx}, {ivy}, {ivz})"
+                                    )
+                                i_res = self.api.drill(
+                                    x=ivx, y=ivy, target_z=ivz, well_type="injection"
+                                )
+                                if i_res.get("ok"):
+                                    drilled_any = True
+                                    # Update tracking
+                                    well_coords.add((ivx, ivy))
+                                    treasury -= cost
+                                    new_iw = i_res.get("result", {})
+                                    res_injectors.setdefault(p_res_id, []).append(new_iw)
+
+                if drilled_any:
+                    # Refresh state after drilling new injectors
+                    state_now = self.api.state()
+                    wells = state_now.get("wells") or []
+            except Exception as ex:
+                if os.environ.get("VERBOSE"):
+                    print(f"  [Auto Heal Error] {ex}")
+
+            # Group wells by reservoir_id (which can be None)
+            wells_by_res: dict[str | None, list[dict]] = {}
+            for w in wells:
+                rid = w.get("reservoir_id")
+                wells_by_res.setdefault(rid, []).append(w)
+
+            for rid, res_wells in wells_by_res.items():  # check total opex is negative first
+                if rid is None:
+                    # Turn off orphan wells
+                    for w in res_wells:
+                        w_id = w["id"]
+                        w_setpoint = w.get("setpoint_rate_bbl_day", 0.0)
+                        if w_setpoint > 0.0:
+                            if os.environ.get("VERBOSE"):
+                                print(f"  [Rate Optimizer] Turning off orphan well {w_id}")
+                            self.api.control_well(well_id=w_id, rate_bbl_day=0.0)
+                    continue
+
+                producers = [w for w in res_wells if w["type"] == "production"]
+                injectors = [w for w in res_wells if w["type"] == "injection"]
+
+                # NOTE: We intentionally do NOT shut down fields with negative net revenue.
+                # Shutting a well to rate=0 means revenue=0 but opex is unchanged → worse deficit.
+                # It is always better to produce at even a tiny rate and get some revenue offset.
+
+                # 1. Optimize Production Wells
+                for pw in producers:
+                    pw_id = pw["id"]
+                    pw_setpoint = pw.get("setpoint_rate_bbl_day", 0.0)
+                    pw_yesterday = pw.get("yesterday_rate_bbl_day", 0.0)
+
+                    target_rate = 200.0
+
+                    if abs(pw_setpoint - target_rate) > 0.1:
+                        if os.environ.get("VERBOSE"):
+                            print(
+                                f"  [Rate Optimizer] Setting production well {pw_id} rate to {target_rate:.1f} (yesterday: {pw_yesterday:.1f})"
+                            )
+                        self.api.control_well(well_id=pw_id, rate_bbl_day=target_rate)
+
+                # 2. Optimize Injection Wells
+                if injectors:
+                    if producers:
+                        rates = [pw.get("yesterday_rate_bbl_day", 0.0) for pw in producers]
+                        max_prod_rate = max(rates) if rates else 0.0
+                        # 0.55 * max_prod_rate / len(injectors) is mathematically sufficient to give max pressure boost (0.5)
+                        # We use a lower minimum (50.0 instead of 100.0) to prevent power grid overload (brownouts)
+                        # during startup and sequential stepping.
+                        rate_per_injector = max(50.0, 0.55 * max_prod_rate / len(injectors))
+                        rate_per_injector = min(200.0, rate_per_injector)
+                    else:
+                        rate_per_injector = 0.0
+
+                    for iw in injectors:
+                        iw_id = iw["id"]
+                        iw_setpoint = iw.get("setpoint_rate_bbl_day", 0.0)
+                        if abs(iw_setpoint - rate_per_injector) > 0.1:
+                            if os.environ.get("VERBOSE"):
+                                print(
+                                    f"  [Rate Optimizer] Setting injection well {iw_id} rate to {rate_per_injector:.1f}"
+                                )
+                            self.api.control_well(well_id=iw_id, rate_bbl_day=rate_per_injector)
+
+            # --- AUTO SET REFINERY RATES ---
+            try:
+                # Detect outages
+                had_outage = False
+                last_balance = state_now.get("last_day_balance_state_by_hour") or []
+                if any(s in ("brownout", "blackout") for s in last_balance):
+                    had_outage = True
+                    if os.environ.get("VERBOSE"):
+                        print(
+                            f"  [Rate Optimizer] Outage detected yesterday: {last_balance}. Emergency shutdown of refineries."
+                        )
+
+                refineries = [t for t in state_now.get("tiles", []) if t.get("type") == "refinery"]
+
+                # Calculate safe refinery rate based on power capacity
+                if had_outage:
+                    target_refinery_rate = 0.0
+                else:
+                    # Sum of dispatchable capacity
+                    total_gen_cap = 0.0
+                    for t in state_now.get("tiles", []):
+                        if t.get("operational") and t.get("type") in ("coal_plant", "gas_peaker"):
+                            total_gen_cap += float(t.get("capacity_kw", 0.0))
+
+                    # Peak civilian demand
+                    pop = float(state_now.get("population", 0.0))
+                    peak_res = pop * 0.333 * 1.5
+                    peak_comm = sum(
+                        50.0
+                        for t in state_now.get("tiles", [])
+                        if t.get("type") == "commercial" and t.get("operational")
+                    )
+                    peak_ind = sum(
+                        300.0
+                        for t in state_now.get("tiles", [])
+                        if t.get("type") == "industrial" and t.get("operational")
+                    )
+                    peak_civilian = peak_res + peak_comm + peak_ind
+
+                    # Well demand
+                    well_demand = 0.0
+                    for w in wells:
+                        w_type = w.get("type")
+                        w_rate = float(w.get("setpoint_rate_bbl_day", 0.0))
+                        if w_type == "production":
+                            well_demand += w_rate * 15.0 / 24.0
+                        elif w_type == "injection":
+                            well_demand += w_rate * 50.0 / 24.0
+
+                    # Available kW for refinery
+                    # We use a safety buffer of 150 kW
+                    avail_kw = total_gen_cap - peak_civilian - well_demand - 150.0
+                    # 1 bbl/day throughput = 200 kWh/day = 8.33 kW continuous
+                    target_refinery_rate = max(0.0, avail_kw * 24.0 / 200.0)
+                    target_refinery_rate = min(250.0, target_refinery_rate)
+
+                for r in refineries:
+                    r_id = r.get("id")
+                    r_setpoint = r.get("setpoint_rate_bbl_day", 0.0)
+
+                    # Apply ramp limit to avoid sudden load shock
+                    if target_refinery_rate > r_setpoint:
+                        new_rate = min(target_refinery_rate, r_setpoint + 30.0)
+                    else:
+                        new_rate = target_refinery_rate
+
+                    # Let's ensure new_rate is rounded to 1 decimal place
+                    new_rate = round(new_rate, 1)
+
+                    if abs(r_setpoint - new_rate) > 0.1:
+                        if os.environ.get("VERBOSE"):
+                            print(
+                                f"  [Rate Optimizer] Setting refinery {r_id} rate to {new_rate:.1f} (target: {target_refinery_rate:.1f}, yesterday had outage: {had_outage})"
+                            )
+                        self.api.control_refinery(refinery_id=r_id, rate_bbl_day=new_rate)
+            except Exception as ex:
+                if os.environ.get("VERBOSE"):
+                    print(f"  [Auto Refinery Rate Error] {ex}")
+        except Exception as ex:
+            if os.environ.get("VERBOSE"):
+                print(f"  [Rate Optimizer Error] {ex}")
 
     def _step(self, state: GraphState) -> GraphState:
         """Advance the world by `step_days` and refresh `day`."""
@@ -860,11 +1913,17 @@ class LangGraphAgent(BaseAgent):
         remaining = max(1, state.get("game_days", 0) - state.get("day", 0))
         days = min(days, remaining)
         if os.environ.get("VERBOSE"):
-            print(f"  [Step] Advancing world by {days} day(s)")
-        with contextlib.suppress(RuntimeError):
-            self.api.step(days=days)
+            print(f"  [Step] Advancing world by {days} day(s) sequentially")
+
+        for _ in range(days):
+            with contextlib.suppress(RuntimeError):
+                self.api.step(days=1)
+            # Run background optimizations after each daily step
+            self._optimize_well_rates()
+            self._auto_build_parks()
+
         new_state = self.api.state()
-        return {"obs": new_state, "day": int(new_state.get("day", 0))}
+        return {"obs": new_state, "day": new_state.get("day", 0)}
 
     def _route_after_step(self, state: GraphState) -> str:
         return "observe" if state.get("day", 0) < state.get("game_days", 0) else "end"

@@ -90,7 +90,7 @@ def test_llm_client_uses_ollama_environment_aliases(monkeypatch) -> None:
     from typing import Any, cast
 
     assert str(cast(Any, client)._client.base_url).startswith("http://ollama:11434")
-    assert client.model == "qwen-test"
+    assert cast(Any, client).model == "qwen-test"
 
 
 class FakeApi:

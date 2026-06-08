@@ -105,7 +105,7 @@ class LLMClient(Protocol):
         self,
         *,
         system: str,
-        user: str,
+        user: str | list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int = 2048,
     ) -> LLMResponse: ...
@@ -146,17 +146,24 @@ class OpenAILLM:
         self,
         *,
         system: str,
-        user: str,
+        user: str | list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int = 2048,
     ) -> LLMResponse:
+        if isinstance(user, list):
+            messages = []
+            if system:
+                messages.append({"role": "system", "content": system})
+            messages.extend(user)
+        else:
+            messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ]
         body = {
             "model": self.model,
             "max_tokens": max_tokens,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            "messages": messages,
             "tools": [_openai_tool_schema(t) for t in tools],
         }
         r = self._client.post("/chat/completions", json=body)
@@ -232,7 +239,7 @@ class AnthropicLLM:
         self,
         *,
         system: str,
-        user: str,
+        user: str | list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int = 2048,
     ) -> LLMResponse:
@@ -253,6 +260,16 @@ class AnthropicLLM:
         summarised state) is the only thing the model has to chew
         through on the hot path.
         """
+        if isinstance(user, list):
+            msg_list = []
+            for m in user:
+                role = m.get("role")
+                content = m.get("content")
+                if role in ("user", "assistant"):
+                    msg_list.append({"role": role, "content": content})
+        else:
+            msg_list = [{"role": "user", "content": user}]
+
         body = {
             "model": self.model,
             "max_tokens": max_tokens,
@@ -263,7 +280,7 @@ class AnthropicLLM:
                     "cache_control": {"type": "ephemeral"},
                 }
             ],
-            "messages": [{"role": "user", "content": user}],
+            "messages": msg_list,
             "tools": [_anthropic_tool_schema(t) for t in tools],
         }
         r = self._client.post("/messages", json=body)
@@ -346,16 +363,23 @@ class OllamaLLM:
         self,
         *,
         system: str,
-        user: str,
+        user: str | list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int = 2048,
     ) -> LLMResponse:
-        body: dict[str, Any] = {
-            "model": self.model,
-            "messages": [
+        if isinstance(user, list):
+            messages = []
+            if system:
+                messages.append({"role": "system", "content": system})
+            messages.extend(user)
+        else:
+            messages = [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
-            ],
+            ]
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
             "tools": [_openai_tool_schema(t) for t in tools],
             "stream": False,
             "options": {"num_predict": max_tokens},
@@ -439,17 +463,33 @@ class NvidiaLLM:
         self,
         *,
         system: str,
-        user: str,
+        user: str | list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int = 2048,
     ) -> LLMResponse:
-        from langchain_core.messages import HumanMessage, SystemMessage
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
         runnable = self._client
         if tools:
             runnable = runnable.bind_tools([_openai_tool_schema(t) for t in tools])
         runnable = runnable.bind(max_completion_tokens=max_tokens)
-        ai_msg = runnable.invoke([SystemMessage(content=system), HumanMessage(content=user)])
+
+        langchain_msgs: list[Any] = []
+        if system:
+            langchain_msgs.append(SystemMessage(content=system))
+        if isinstance(user, list):
+            for m in user:
+                role = m.get("role")
+                content = m.get("content")
+                if role == "user":
+                    langchain_msgs.append(HumanMessage(content=content))
+                elif role == "assistant":
+                    langchain_msgs.append(AIMessage(content=content))
+                elif role == "system":
+                    langchain_msgs.append(SystemMessage(content=content))
+        else:
+            langchain_msgs.append(HumanMessage(content=user))
+        ai_msg = runnable.invoke(langchain_msgs)
         tool_calls: list[ToolCall] = [
             ToolCall(name=str(tc.get("name", "")), arguments=dict(tc.get("args") or {}))
             for tc in (getattr(ai_msg, "tool_calls", None) or [])
@@ -517,17 +557,24 @@ class NimLLM:
         self,
         *,
         system: str,
-        user: str,
+        user: str | list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int = 2048,
     ) -> LLMResponse:
+        if isinstance(user, list):
+            messages = []
+            if system:
+                messages.append({"role": "system", "content": system})
+            messages.extend(user)
+        else:
+            messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ]
         body: dict[str, Any] = {
             "model": self.model,
             "max_tokens": max_tokens,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            "messages": messages,
         }
         # NIM (vLLM-backed) validates the request body strictly and
         # rejects `"tools": []` with HTTP 400 — the OpenAI reference
@@ -591,7 +638,7 @@ class MockLLM:
         self,
         *,
         system: str,
-        user: str,
+        user: str | list[dict[str, Any]],
         tools: list[dict[str, Any]],
         max_tokens: int = 2048,
     ) -> LLMResponse:
@@ -700,4 +747,3 @@ def make_llm_from_env(env: dict[str, str] | None = None) -> LLMClient:
         f"unknown LLM_PROVIDER: {provider!r} "
         "(want 'openai', 'anthropic', 'ollama', 'nvidia', or 'nim')"
     )
-

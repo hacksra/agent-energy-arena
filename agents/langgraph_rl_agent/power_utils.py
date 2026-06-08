@@ -124,21 +124,25 @@ def apply_proposed_calls(clone_world: World, proposed_calls: list[Any]) -> None:
         # Handle both ToolCall objects and standard dictionaries
         name = getattr(call, "name", None) or (call.get("name") if isinstance(call, dict) else None)
         arguments = getattr(call, "arguments", None) or (
-            call.get("arguments") if isinstance(call, dict) else {}
+            call.get("arguments") if isinstance(call, dict) else None
         )
+        if not isinstance(arguments, dict):
+            arguments = {}
         if not name:
             continue
 
         method_name = name
-        if method_name == "control/well":
+        if method_name in ("control/well", "set_well_rate"):
             method_name = "control_well"
         elif method_name == "control/battery":
             method_name = "control_battery"
-        elif method_name == "control/refinery":
+        elif method_name in ("control/refinery", "set_refinery_rate"):
             method_name = "control_refinery"
 
         method = getattr(clone_world, method_name, None)
         if method and callable(method):
+            # The ApiClient maps set_well_rate/set_refinery_rate args directly.
+            # Make sure we normalize keys if needed (the simulator method takes well_id/refinery_id).
             with suppress(Exception):
                 method(**arguments)
 
