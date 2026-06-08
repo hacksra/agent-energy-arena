@@ -48,7 +48,7 @@ C = {"scripted": "#999999", "det": "#0072B2", "llm": "#009E73", "rl": "#D55E00",
 SCENARIOS = ["baseline", "hormuz", "grid_stress", "economy_stress", "carbon_cliff", "netzero"]
 NICE = ["Baseline", "Hormuz\n(oil shock)", "Grid\nstress", "Economy\nstress", "Carbon\ncliff", "Net-zero\nmandate"]
 
-# CURRENT scores (seed 42, 730d) — re-measured 2026-06-08
+# CURRENT scores (seed 42, 730d) (re-measured 2026-06-08
 SCRIPTED = [63.4, 64.8, 59.6, 44.6, 50.3, 58.8]
 DET = [70.4, 75.7, 65.7, 58.1, 68.8, 69.5]
 RL = [69.7, 70.5, 69.6, 60.6, 60.3, 60.4]
@@ -97,7 +97,7 @@ def fig_comparison(llm):
     ax.set_xticks(x)
     ax.set_xticklabels(NICE)
     ax.set_ylabel("Score  (0–100, higher = better)")
-    ax.set_title("Both our engineered and learned agents beat the benchmark — on every scenario")
+    ax.set_title("Both our engineered and learned agents beat the benchmark, on every scenario")
     ax.set_ylim(0, 88)
     ax.legend(ncol=2, frameon=True, loc="upper center", bbox_to_anchor=(0.5, -0.13))
     fig.savefig(f"{FIGDIR}/pitch_comparison.png")
@@ -121,9 +121,9 @@ def fig_insight():
     ax.set_ylabel("PPO score − Deterministic score")
     ax.set_title("Engineered wins on anticipated shocks · learned PPO generalises to novel stress")
     ax.set_ylim(-12.5, 9.5)
-    ax.text(0.015, 0.97, "▲ PPO better — operational stress it never trained on",
+    ax.text(0.015, 0.97, "PPO better (^): operational stress it never trained on",
             transform=ax.transAxes, color=C["rl"], fontweight="bold", fontsize=12.5, va="top")
-    ax.text(0.015, 0.86, "▼ Deterministic better — carbon shocks our live-carbon heuristic is tuned for",
+    ax.text(0.015, 0.86, "Deterministic better (v): carbon shocks our heuristic is tuned for",
             transform=ax.transAxes, color=C["det"], fontweight="bold", fontsize=12.5, va="top")
     fig.savefig(f"{FIGDIR}/pitch_insight.png")
     plt.close(fig)
@@ -189,7 +189,7 @@ def fig_netzero():
     inst = _smooth(np.where(dt > 0, 100 * dr / np.maximum(dt, 1), 0.0), 13)
     cum_pct = np.where(cum_t > 0, 100 * cum_r / cum_t, 0)
     # top: instantaneous renewable share (green) + live carbon price (brown twin)
-    ax1.plot(day, inst, color=C["good"], lw=3, label="Renewable share — daily", zorder=5)
+    ax1.plot(day, inst, color=C["good"], lw=3, label="Renewable share (daily)", zorder=5)
     ax1.plot(day, cum_pct, color=C["good"], lw=1.8, ls="-.", alpha=0.55, label="lifetime avg")
     ax1.set_ylabel("Renewable share (%)", color=C["good"])
     ax1.tick_params(axis="y", labelcolor=C["good"])
@@ -212,7 +212,7 @@ def fig_netzero():
                      xy=(retire, 50), xytext=(retire + 40, 12), fontsize=11, fontweight="bold",
                      arrowprops=dict(arrowstyle="->", lw=1.7, color="black"),
                      bbox=dict(boxstyle="round", fc="#fff7e6", ec="#999"))
-    ax1.set_title("Net-zero mandate — the agent reads the carbon ramp and decarbonises in time")
+    ax1.set_title("Net-zero mandate: agent reads the carbon ramp and decarbonises in time")
     l1, lab1 = ax1.get_legend_handles_labels()
     l2, lab2 = axc.get_legend_handles_labels()
     ax1.legend(l1 + l2, lab1 + lab2, loc="lower center", ncol=3, frameon=True, fontsize=11)
@@ -231,7 +231,7 @@ def fig_netzero():
                  color=C["det"], arrowprops=dict(arrowstyle="->", color=C["det"], lw=1.5))
     ax2.set_ylabel("Treasury ($k)")
     ax2.set_xlabel("Day")
-    ax2.set_title("Treasury stays solvent through the transition — decarbonisation that pays", fontsize=13.5)
+    ax2.set_title("Treasury stays solvent through the transition (decarbonisation that pays)", fontsize=13.5)
     fig.tight_layout()
     fig.savefig(f"{FIGDIR}/pitch_netzero.png")
     plt.close(fig)
@@ -266,8 +266,8 @@ def fig_ccs():
     ax1.set_ylim(0, cap * 1.25)
     ax1.legend(loc="center right", frameon=True, fontsize=10.5)
     # bottom: social license + permit
-    ax2.plot(managed["days"], managed["slo"], color=C["good"], lw=3, label="managed — license stays high")
-    ax2.plot(reckless["days"], reckless["slo"], color=C["bad"], lw=3, label="reckless — license collapses")
+    ax2.plot(managed["days"], managed["slo"], color=C["good"], lw=3, label="managed (license stays high)")
+    ax2.plot(reckless["days"], reckless["slo"], color=C["bad"], lw=3, label="reckless (license collapses)")
     if reckless["revs"]:
         ax2.axvline(reckless["revs"][0], color="black", ls=":", lw=2)
         ax2.text(reckless["revs"][0] + 8, 0.5, "permit\nREVOKED", color="black", fontweight="bold", fontsize=10.5)
@@ -524,7 +524,7 @@ def fig_xseed(path="/tmp/xseed.txt"):
     ax.set_xticklabels([f"s{x}" for x in seeds])
     ax.set_ylabel("Score  (0–100)")
     ax.set_xlabel("Random seed (oil fields + weather re-rolled)")
-    ax.set_title("Cross-seed sensitivity — robust across 12 unseen seeds (score never collapses)")
+    ax.set_title("Cross-seed sensitivity: robust across 12 unseen seeds (score never collapses)")
     ax.set_ylim(0, 80)
     from matplotlib.patches import Patch
     leg = [Patch(fc=C["good"], label="solvent (≥90% days in black)"),
@@ -534,6 +534,83 @@ def fig_xseed(path="/tmp/xseed.txt"):
     fig.savefig(f"{FIGDIR}/pitch_xseed.png")
     plt.close(fig)
     print(f"wrote pitch_xseed.png (mean {m:.1f}, min {min(scores):.1f})")
+
+
+_CITY_TYPES = ["empty", "road", "town_hall", "house", "commercial", "industrial", "park",
+               "solar_farm", "wind_turbine", "gas_peaker", "coal_plant", "battery", "refinery", "pipeline"]
+_CITY_COLORS = ["#f5f5f5", "#9aa0aa", "#c2185b", "#4a90e2", "#ff8c1a", "#8d6e63", "#2eb872",
+                "#ffd000", "#17a2b8", "#ef8354", "#222222", "#7b2cbf", "#e63946", "#b5651d"]
+
+
+def fig_filmstrip(module="scenarios.hormuz", seed=42):
+    """Grid-building filmstrip: city snapshots at the scenario's referenced event days,
+    showing the agent build the grid out as the shock unfolds."""
+    import importlib
+    import tempfile
+
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch
+
+    from fastapi.testclient import TestClient
+
+    from agents.api_client import ApiClient
+    from world.api import create_app
+    from world.sim import World
+
+    idx = {t: i for i, t in enumerate(_CITY_TYPES)}
+    targets = [(0, "Day 0: start"), (200, "d200: Hormuz tension"), (241, "d241: STRAIT CLOSED"),
+               (430, "d430: oil-funded build-out"), (640, "d640: clean-power pivot")]
+    agent_cls = importlib.import_module("submit.agent").Agent
+    world = World(runs_root=tempfile.mkdtemp(), run_prefix="film", seed_starter_grid=True)
+    api = ApiClient(transport=TestClient(create_app(world=world)))
+    api.attach_scenario(module)
+    ag = agent_cls(api, seed=seed)
+    api.reset(seed=seed)
+    s = api.state()
+    W, H = int(s["config"]["world_w"]), int(s["config"]["world_h"])
+
+    def snap():
+        grid = np.zeros((H, W), int)
+        for t in s["tiles"]:
+            grid[int(t["y"]), int(t["x"])] = idx.get(t.get("type", "empty"), 0)
+        wells = [(int(w["x"]), int(w["y"]), w.get("type")) for w in s.get("wells", [])]
+        return grid, wells, int(s["population"]), float(s["treasury"])
+
+    snaps, ti = [], 0
+    while s["day"] < 730:
+        while ti < len(targets) and s["day"] >= targets[ti][0]:
+            g, w, p, tr = snap()
+            snaps.append((targets[ti][1], g, w, p, tr))
+            ti += 1
+        ag.act(s)
+        api.step(days=max(1, min(7, ag.next_step_days(s))))
+        s = api.state()
+    while ti < len(targets):
+        g, w, p, tr = snap()
+        snaps.append((targets[ti][1], g, w, p, tr))
+        ti += 1
+
+    cmap = ListedColormap(_CITY_COLORS)
+    n = len(snaps)
+    fig, axes = plt.subplots(1, n, figsize=(2.9 * n, 3.6))
+    for ax, (lab, grid, wells, pop, tr) in zip(axes, snaps):
+        ax.imshow(grid, cmap=cmap, origin="upper", vmin=0, vmax=len(_CITY_TYPES) - 1, interpolation="nearest")
+        for x, y, k in wells:
+            ax.scatter(x, y, marker="v" if k == "production" else "^",
+                       c="#d00000" if k == "production" else "#0066cc", edgecolors="black", s=24, zorder=3)
+        ax.set_title(lab, fontsize=11.5, fontweight="bold")
+        ax.set_xlabel(f"pop {pop}   |   \${tr / 1000:.0f}k", fontsize=10)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.grid(False)
+    keys = ["house", "commercial", "park", "solar_farm", "coal_plant", "gas_peaker", "refinery", "pipeline"]
+    handles = [Patch(fc=_CITY_COLORS[idx[k]], ec="#888", label=k.replace("_", " ")) for k in keys]
+    fig.legend(handles=handles, loc="lower center", ncol=8, frameon=False, fontsize=9.5, bbox_to_anchor=(0.5, -0.02))
+    fig.suptitle("The agent builds the city as the shock unfolds (Hormuz scenario)", fontsize=15, fontweight="bold")
+    fig.tight_layout(rect=(0, 0.06, 1, 0.94))
+    fig.savefig(f"{FIGDIR}/pitch_filmstrip.png")
+    plt.close(fig)
+    print(f"wrote pitch_filmstrip.png ({n} frames)")
 
 
 def fig_rlcurve(path="analysis/figures/rl_training.csv"):
@@ -579,6 +656,8 @@ if __name__ == "__main__":
         fig_rlcurve()
     if which in ("all", "scenarios"):
         fig_scenarios()
+    if which in ("all", "filmstrip"):
+        fig_filmstrip()
     llm = load_llm()
     if which in ("all", "bars"):
         fig_comparison(llm)
