@@ -86,12 +86,12 @@ def load_pure_llm():
     return [scores.get(key.get(s, s)) for s in SCENARIOS]
 
 
-def _labels(ax, bars, fmt="{:.0f}", dy=0.5):
+def _labels(ax, bars, fmt="{:.0f}", dy=0.5, color="black"):
     for b in bars:
         h = b.get_height()
         if h and not np.isnan(h):
             ax.text(b.get_x() + b.get_width() / 2, h + dy, fmt.format(h),
-                    ha="center", va="bottom", fontsize=10.5, fontweight="bold")
+                    ha="center", va="bottom", fontsize=10.5, fontweight="bold", color=color)
 
 
 def fig_comparison(pure=None):
@@ -105,19 +105,21 @@ def fig_comparison(pure=None):
     pure_v = [v if v is not None else np.nan for v in pure]
     fig, ax = plt.subplots(figsize=(12, 6.2))
     x = np.arange(len(SCENARIOS))
-    series = [("Baseline (scripted)", SCRIPTED, C["scripted"], None),
-              ("Pure LLM (no operator)", pure_v, "#7B2CBF", "//"),
-              ("Pure PPO (deep RL)", RL, C["rl"], None),
+    # the three comparators are muted (a neutral grey ramp); only OUR bar carries colour
+    series = [("Baseline (scripted)", SCRIPTED, "#CBD0D6", None),
+              ("Pure LLM (no operator)", pure_v, "#A6ACB4", "//"),
+              ("Pure PPO (deep RL)", RL, "#787F88", None),
               ("Our combined operator", DET, C["det"], None)]
     n = len(series)
     w = 0.8 / n
     for i, (lab, vals, col, hatch) in enumerate(series):
         off = (i - (n - 1) / 2) * w
-        edge = "#173A5E" if lab.startswith("Our") else "white"
-        lw = 1.6 if lab.startswith("Our") else 0.6
+        ours = lab.startswith("Our")
+        edge = "#0B2740" if ours else "white"
+        lw = 1.8 if ours else 0.5
         bars = ax.bar(x + off, vals, w, label=lab, color=col, edgecolor=edge,
-                      linewidth=lw, hatch=hatch)
-        _labels(ax, bars)
+                      linewidth=lw, hatch=hatch, zorder=3 if ours else 2)
+        _labels(ax, bars, color=C["det"] if ours else "#3A4149")
     ax.axhline(np.mean(SCRIPTED), color=C["scripted"], ls=":", lw=1.5, alpha=0.7)
     ax.set_xticks(x)
     ax.set_xticklabels(NICE)
