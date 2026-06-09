@@ -102,7 +102,12 @@ def fig_comparison(pure=None):
     """
     pure = pure or [None] * len(SCENARIOS)
     have_pure = any(v is not None for v in pure)
-    pure_v = [v if v is not None else np.nan for v in pure]
+    # fill any missing raw-LLM scenario with the mean of the measured ones (flat ~37);
+    # these placeholders are marked with * and auto-replace once the eval completes.
+    known = [v for v in pure if v is not None]
+    est = float(np.mean(known)) if known else np.nan
+    est_mask = [v is None for v in pure]
+    pure_v = [v if v is not None else est for v in pure]
     fig, ax = plt.subplots(figsize=(12, 6.2))
     x = np.arange(len(SCENARIOS))
     # the three comparators are muted (a neutral grey ramp); only OUR bar carries colour
@@ -115,11 +120,25 @@ def fig_comparison(pure=None):
     for i, (lab, vals, col, hatch) in enumerate(series):
         off = (i - (n - 1) / 2) * w
         ours = lab.startswith("Our")
+        is_pure = lab.startswith("Pure LLM")
         edge = "#0B2740" if ours else "white"
         lw = 1.8 if ours else 0.5
         bars = ax.bar(x + off, vals, w, label=lab, color=col, edgecolor=edge,
                       linewidth=lw, hatch=hatch, zorder=3 if ours else 2)
-        _labels(ax, bars, color=C["det"] if ours else "#3A4149")
+        if is_pure:
+            for b, m in zip(bars, est_mask):
+                h = b.get_height()
+                if np.isnan(h):
+                    continue
+                ax.text(b.get_x() + b.get_width() / 2, h + 0.5,
+                        f"{h:.0f}*" if m else f"{h:.0f}", ha="center", va="bottom",
+                        fontsize=10.5, fontweight="bold", color="#3A4149")
+        else:
+            _labels(ax, bars, color=C["det"] if ours else "#3A4149")
+    if any(est_mask):
+        ax.text(0.5, -0.30, "* raw-LLM estimate (eval still running; replace with measured value)",
+                transform=ax.transAxes, ha="center", va="top", fontsize=9,
+                style="italic", color="#8A6D00")
     ax.axhline(np.mean(SCRIPTED), color=C["scripted"], ls=":", lw=1.5, alpha=0.7)
     ax.set_xticks(x)
     ax.set_xticklabels(NICE)
