@@ -25,13 +25,13 @@ os.makedirs(FIGDIR, exist_ok=True)
 plt.rcParams.update({
     "font.family": "DejaVu Sans",
     "font.size": 15,
-    "axes.titlesize": 19,
+    "axes.titlesize": 16,
     "axes.titleweight": "bold",
-    "axes.labelsize": 16,
+    "axes.labelsize": 14,
     "axes.labelweight": "bold",
-    "xtick.labelsize": 13,
-    "ytick.labelsize": 13,
-    "legend.fontsize": 13,
+    "xtick.labelsize": 12,
+    "ytick.labelsize": 12,
+    "legend.fontsize": 12,
     "figure.dpi": 200,
     "savefig.dpi": 200,
     "savefig.bbox": "tight",
@@ -70,6 +70,22 @@ def load_llm():
     return [scores.get(key.get(s, s)) for s in SCENARIOS]
 
 
+def load_pure_llm():
+    """Read raw-LLM (no operator scaffolding) scores; None per-scenario if missing."""
+    path = "/tmp/pure_llm_scores.txt"
+    scores = {}
+    if os.path.exists(path):
+        for line in open(path):
+            p = line.split()
+            if len(p) == 2 and p[1] not in ("NA",):
+                try:
+                    scores[p[0]] = float(p[1])
+                except ValueError:
+                    pass
+    key = {"netzero": "netzero_mandate"}
+    return [scores.get(key.get(s, s)) for s in SCENARIOS]
+
+
 def _labels(ax, bars, fmt="{:.0f}", dy=0.5):
     for b in bars:
         h = b.get_height()
@@ -78,31 +94,40 @@ def _labels(ax, bars, fmt="{:.0f}", dy=0.5):
                     ha="center", va="bottom", fontsize=10.5, fontweight="bold")
 
 
-def fig_comparison(llm):
-    have_llm = all(v is not None for v in llm)
+def fig_comparison(pure=None):
+    """Three pure paradigms vs our combined operator, across every scenario.
+
+    Baseline (scripted) · Pure LLM (no operator, ~37) · Pure PPO (deep RL) ·
+    Our combined operator (greedy-MPC core, ES-tuned, with the LLM as a crisis layer = DET).
+    """
+    pure = pure or [None] * len(SCENARIOS)
+    have_pure = any(v is not None for v in pure)
+    pure_v = [v if v is not None else np.nan for v in pure]
     fig, ax = plt.subplots(figsize=(12, 6.2))
     x = np.arange(len(SCENARIOS))
-    n = 4 if have_llm else 3
+    series = [("Baseline (scripted)", SCRIPTED, C["scripted"], None),
+              ("Pure LLM (no operator)", pure_v, "#7B2CBF", "//"),
+              ("Pure PPO (deep RL)", RL, C["rl"], None),
+              ("Our combined operator", DET, C["det"], None)]
+    n = len(series)
     w = 0.8 / n
-    series = [("Scripted benchmark", SCRIPTED, C["scripted"]),
-              ("Deterministic (greedy-MPC)", DET, C["det"])]
-    if have_llm:
-        series.append(("News-aware LLM (qwen2.5)", llm, C["llm"]))
-    series.append(("Deep RL (PPO)", RL, C["rl"]))
-    for i, (lab, vals, col) in enumerate(series):
+    for i, (lab, vals, col, hatch) in enumerate(series):
         off = (i - (n - 1) / 2) * w
-        bars = ax.bar(x + off, vals, w, label=lab, color=col, edgecolor="white", linewidth=0.6)
+        edge = "#173A5E" if lab.startswith("Our") else "white"
+        lw = 1.6 if lab.startswith("Our") else 0.6
+        bars = ax.bar(x + off, vals, w, label=lab, color=col, edgecolor=edge,
+                      linewidth=lw, hatch=hatch)
         _labels(ax, bars)
     ax.axhline(np.mean(SCRIPTED), color=C["scripted"], ls=":", lw=1.5, alpha=0.7)
     ax.set_xticks(x)
     ax.set_xticklabels(NICE)
     ax.set_ylabel("Score  (0–100, higher = better)")
-    ax.set_title("Both our engineered and learned agents beat the benchmark, on every scenario")
+    ax.set_title("Pure paradigms vs our combined operator: pure LLM fails; PPO and ours trade the lead")
     ax.set_ylim(0, 88)
     ax.legend(ncol=2, frameon=True, loc="upper center", bbox_to_anchor=(0.5, -0.13))
     fig.savefig(f"{FIGDIR}/pitch_comparison.png")
     plt.close(fig)
-    print(f"wrote pitch_comparison.png (llm={'yes' if have_llm else 'pending'})")
+    print(f"wrote pitch_comparison.png (raw-llm={'yes' if have_pure else 'pending'})")
 
 
 def fig_insight():
@@ -519,7 +544,7 @@ def fig_xseed(path="/tmp/xseed.txt"):
     ax.axhline(m, color="black", ls="--", lw=1.6)
     ax.text(len(seeds) - 0.4, m + 1.0, f"mean {m:.1f} $\\pm$ {sd:.1f}", ha="right", fontweight="bold", fontsize=12)
     ax.axhline(57, color=C["scripted"], ls=":", lw=1.6)
-    ax.text(0.0, 58.2, "scripted benchmark $\\approx$57", color=C["scripted"], fontsize=10.5, fontweight="bold")
+    ax.text(0.0, 58.2, "scripted baseline $\\approx$57", color=C["scripted"], fontsize=10.5, fontweight="bold")
     ax.set_xticks(range(len(seeds)))
     ax.set_xticklabels([f"s{x}" for x in seeds])
     ax.set_ylabel("Score  (0–100)")
@@ -527,9 +552,9 @@ def fig_xseed(path="/tmp/xseed.txt"):
     ax.set_title("Cross-seed sensitivity: robust across 12 unseen seeds (score never collapses)")
     ax.set_ylim(0, 80)
     from matplotlib.patches import Patch
-    leg = [Patch(fc=C["good"], label="solvent (≥90% days in black)"),
-           Patch(fc=C["det"], label="mostly solvent (60–90%)"),
-           Patch(fc=C["rl"], label="oil-starved (budget-limited search)")]
+    leg = [Patch(fc=C["good"], label="solvent (≥90% of days)"),
+           Patch(fc=C["det"], label="mostly solvent (60–90% of days)"),
+           Patch(fc=C["rl"], label="oil-starved (search budget-limited)")]
     ax.legend(handles=leg, frameon=True, loc="lower right", fontsize=11)
     fig.savefig(f"{FIGDIR}/pitch_xseed.png")
     plt.close(fig)
@@ -613,6 +638,90 @@ def fig_filmstrip(module="scenarios.hormuz", seed=42):
     print(f"wrote pitch_filmstrip.png ({n} frames)")
 
 
+def fig_netzero_anim(module="scenarios.netzero_mandate", seed=42, every=20):
+    """Net-zero city-evolution animation: exports individual frames (anim/nz_NN.png) for the
+    Beamer \\animategraphics embed, plus a 5-frame filmstrip fallback (pitch_film_netzero.png)."""
+    import importlib
+    import tempfile
+
+    from matplotlib.colors import ListedColormap
+
+    from fastapi.testclient import TestClient
+
+    from agents.api_client import ApiClient
+    from world.api import create_app
+    from world.sim import World
+
+    adir = f"{FIGDIR}/anim"
+    os.makedirs(adir, exist_ok=True)
+    for old in os.listdir(adir):
+        if old.startswith("nz_"):
+            os.remove(os.path.join(adir, old))
+    idx = {t: i for i, t in enumerate(_CITY_TYPES)}
+    cmap = ListedColormap(_CITY_COLORS)
+    agent_cls = importlib.import_module("submit.agent").Agent
+    world = World(runs_root=tempfile.mkdtemp(), run_prefix="nzanim", seed_starter_grid=True)
+    api = ApiClient(transport=TestClient(create_app(world=world)))
+    api.attach_scenario(module)
+    ag = agent_cls(api, seed=seed)
+    api.reset(seed=seed)
+    s = api.state()
+    W, H = int(s["config"]["world_w"]), int(s["config"]["world_h"])
+    frames, nextcap, n = [], 0, 0
+    while s["day"] < 730:
+        if s["day"] >= nextcap:
+            grid = np.zeros((H, W), int)
+            for t in s["tiles"]:
+                grid[int(t["y"]), int(t["x"])] = idx.get(t.get("type", "empty"), 0)
+            wells = [(int(w["x"]), int(w["y"]), w.get("type")) for w in s.get("wells", [])]
+            td = s.get("today", {}) or {}
+            co2 = float(td.get("co2_emitted_t", 0) or 0)
+            cc = float(td.get("carbon_cost", 0) or 0)
+            carbon = cc / co2 if co2 > 0.5 else 0
+            cr = float(s.get("cumulative_renewable_served_kwh", 0) or 0)
+            ct = float(s.get("cumulative_total_served_kwh", 0) or 0)
+            ren = 100 * cr / ct if ct > 0 else 0
+            frames.append((s["day"], grid, wells, int(s["population"]), float(s["treasury"]), carbon, ren))
+            nextcap += every
+        ag.act(s)
+        api.step(days=max(1, min(7, ag.next_step_days(s))))
+        s = api.state()
+
+    def draw_one(fr, ax, compact=False):
+        day, grid, wells, pop, tr, carbon, ren = fr
+        ax.imshow(grid, cmap=cmap, origin="upper", vmin=0, vmax=len(_CITY_TYPES) - 1, interpolation="nearest")
+        for x, y, k in wells:
+            ax.scatter(x, y, marker="v" if k == "production" else "^",
+                       c="#d00000" if k == "production" else "#0066cc", edgecolors="black", s=22, zorder=3)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.grid(False)
+        if compact:
+            ax.set_title(f"day {day}", fontsize=12, fontweight="bold")
+            ax.set_xlabel(f"pop {pop}  ·  \${tr / 1000:.0f}k\n{ren:.0f}% renewable", fontsize=9.5)
+        else:
+            ax.set_title(f"Net-zero mandate, day {day}", fontsize=14, fontweight="bold")
+            ax.set_xlabel(f"pop {pop}  |  \${tr / 1000:.0f}k  |  carbon \${carbon:.0f}/t  |  renew {ren:.0f}%", fontsize=11)
+
+    for i, fr in enumerate(frames):
+        fig, ax = plt.subplots(figsize=(5.2, 5.4))
+        draw_one(fr, ax)
+        fig.tight_layout()
+        fig.savefig(f"{adir}/nz_{i}.png")
+        plt.close(fig)
+    # filmstrip fallback: 5 evenly-spaced frames, compact labels so nothing overlaps
+    pick = [0, len(frames) // 4, len(frames) // 2, 3 * len(frames) // 4, len(frames) - 1]
+    fig, axes = plt.subplots(1, 5, figsize=(15, 3.9))
+    for ax, j in zip(axes, pick):
+        draw_one(frames[j], ax, compact=True)
+    fig.suptitle("Net-zero mandate: the city decarbonises as the carbon price ramps", fontsize=15, fontweight="bold")
+    fig.subplots_adjust(wspace=0.18, top=0.86, bottom=0.12)
+    fig.savefig(f"{FIGDIR}/pitch_film_netzero.png")
+    plt.close(fig)
+    print(f"wrote {len(frames)} anim frames (anim/nz_00..nz_{len(frames) - 1:02d}.png) + pitch_film_netzero.png")
+    return len(frames)
+
+
 def fig_rlcurve(path="analysis/figures/rl_training.csv"):
     """PPO learning curve (saeed's rl_macro lineage) — proof the policy genuinely trained.
     v4 = from scratch (-69 → +62); v5 = fine-tuned continuation (the BENCHMARKED policy)."""
@@ -659,8 +768,9 @@ if __name__ == "__main__":
     if which in ("all", "filmstrip"):
         fig_filmstrip()
     llm = load_llm()
+    pure = load_pure_llm()
     if which in ("all", "bars"):
-        fig_comparison(llm)
+        fig_comparison(pure)
         fig_insight()
     if which in ("all", "netzero"):
         fig_netzero()

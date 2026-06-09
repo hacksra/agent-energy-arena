@@ -8,6 +8,7 @@
 \usetikzlibrary{arrows.meta,positioning,shapes.geometric}
 \usepackage{xcolor}
 \usepackage{bm}
+\usepackage{animate}
 
 \graphicspath{{../analysis/figures/}{analysis/figures/}{logos/}{../}}
 
@@ -27,7 +28,7 @@
 \setbeamertemplate{frametitle}{\vskip5pt\insertframetitle\vskip-3pt\textcolor{cAcc}{\rule{\textwidth}{1.1pt}}}
 \setbeamertemplate{footline}{%
   \hbox to\paperwidth{\hspace*{0.4cm}\textcolor{cMut}{\scriptsize EAGE 2026 : Energy-AI Nexus}\hfill
-  \textcolor{cMut}{\scriptsize \insertframenumber\,/\,16}\hspace*{0.4cm}}\vskip2pt}
+  \textcolor{cMut}{\scriptsize \insertframenumber\,/\,18}\hspace*{0.4cm}}\vskip2pt}
 
 \newcommand{\hl}[1]{\textcolor{cAcc}{\textbf{#1}}}
 \newcommand{\dotsep}{\,\textcolor{cMut}{\textbullet}\,}
@@ -43,7 +44,7 @@
     \node[draw=cAcc,very thick,rounded corners,inner sep=10pt,align=center,text width=10.5cm]{
       \large\textit{``Can an AI run a city to \hl{net-zero}, without going \textcolor{cRL}{broke} or \textcolor{cRL}{dark}?''}};
   \end{tikzpicture}\\[7mm]
-  {\normalsize Reza Najafi \dotsep Sa'eed Telvari \dotsep Ali Raeini}\\[1mm]
+  {\normalsize Reza Najafi \dotsep Saeed Telvari \dotsep Ali Raeini}\\[1mm]
   {\footnotesize\textcolor{cMut}{EAGE 2026 : Energy-AI Nexus Hackathon}}
 \end{frame}
 
@@ -59,71 +60,85 @@
   \end{itemize}
   \medskip
   \normalsize One score (0 to 100) = the real-world \textbf{energy trilemma} in a sandbox.
-  \textcolor{cMut}{Our job: an AI that wins it, and that we can explain.}
 \end{frame}
 
-% 3. APPROACH (colour-coded cards, ES defined)
-\begin{frame}{Our approach: \emph{four ``brains'', one operator}}
-  \centering\footnotesize
-  \textbf{One loop:} read the world (incl. event \textcolor{cRL}{NEWS}) $\rightarrow$ a \textbf{brain} picks the strategy
-  $\rightarrow$ deterministic ``hands'' place the tiles $\rightarrow$ act, and \textbf{log why}. \emph{We swap only the brain:}
+% 3. STRATEGY FROM PLAYING (concise)
+\begin{frame}{Our strategy, learned by \emph{playing it first}}
+  \large
+  We played the game by hand before writing any agent. The key realisation:
   \vskip3mm
-  \begin{tikzpicture}[font=\scriptsize, every node/.style={rounded corners,line width=1.3pt,align=center,text width=2.5cm,minimum height=2.0cm,inner sep=4pt}]
-    \node[draw=cDet,fill=cDet!8] (a) at (0,0)
-      {\textbf{\textcolor{cDet}{Greedy-MPC}}\\[2pt]\scriptsize hand-coded\\ priority ladder\\[2pt](deterministic)};
-    \node[draw=cLLM,fill=cLLM!8] (b) at (3.25,0)
-      {\textbf{\textcolor{cLLM}{News-aware LLM}}\\[2pt]\scriptsize qwen2.5\\ reads the crisis\\ text, reasons};
-    \node[draw=cRL,fill=cRL!8] (c) at (6.5,0)
-      {\textbf{\textcolor{cRL}{Deep RL (PPO)}}\\[2pt]\scriptsize a policy network\\ \emph{trained} to play\\ (1.4M steps)};
-    \node[draw=cES,fill=cES!8] (d) at (9.75,0)
-      {\textbf{\textcolor{cES}{Evolution Strategy}}\\[2pt]\scriptsize learning optimiser\\ (RL-family); \emph{tunes}\\ the 12 knobs};
-    \node[draw=none,fill=none,text width=2.5cm,minimum height=0pt,font=\bfseries\tiny,text=cDet] at ([yshift=4mm]a.north) {OUR SUBMISSION};
-  \end{tikzpicture}
-  \vskip4mm
-  {\scriptsize\textcolor{cMut}{Same macro vocabulary + tile-placement for all four $\Rightarrow$ RL/LLM are drop-in swaps, not rewrites. Every decision is logged by the \textbf{Explainer}: \emph{action $\cdot$ cause $\cdot$ forecast}.}}
+  \begin{center}\hl{\Large It is an ECONOMIC problem, not an engineering one.}\end{center}
+  \vskip3mm
+  \normalsize You start in decline (population bleeds, treasury is thin). The only winning order:
+  \smallskip
+  \begin{enumerate}\setlength\itemsep{2pt}
+    \item \textbf{Cash engine first}: cheap firm power (coal) + oil revenue.
+    \item \textbf{Spend it on people}: an aggressive housing / jobs / parks engine.
+    \item \textbf{Decarbonise late}: buy renewables once you can afford the score.
+  \end{enumerate}
+  \smallskip
+  {\footnotesize\textcolor{cMut}{We matched methods to the problem: a hand-coded \textbf{heuristic} for the known economics, an \textbf{LLM} for unpredictable crises, and \textbf{RL} to tune the heuristic and to test whether learning beats hand-coding.}}
+\end{frame}
+
+% 4. WHAT FAILS FIRST -> STRATEGY
+\begin{frame}{What fails first, and the strategy it forced}
+  \footnotesize
+  Playing it surfaced non-obvious failure modes that drove every design choice:
+  \smallskip
+  \begin{itemize}\setlength\itemsep{4pt}
+    \item \textbf{The WORKFORCE collapses first}, not the geology: production dies $\sim$day 364 from a staffing shortfall, with $\sim$80\% of the oil still down there. $\Rightarrow$ \hl{build the population engine early and never stop}.
+    \item \textbf{Oil is permeability-limited} ($\sim$25 to 50 bbl/day, not the ``200''). $\Rightarrow$ drill dense, high-perm cores.
+    \item \hl{Refining is a carbon trap}: $+91\%$ revenue but power-hungry, which crashes the renewable score. $\Rightarrow$ sell crude, stay green.
+    \item \textbf{Firm power $\geq \sim$1$\times$ peak or death-spiral} (renewables alone gave 3{,}898 blackout-hours). $\Rightarrow$ keep coal/gas until storage can cover.
+    \item \textbf{Treasury saturates}; the genuinely hard axes are \textbf{population} and \textbf{renewables}.
+  \end{itemize}
+  \smallskip
+  \centering\hl{Strategy: cash first (coal + oil) $\rightarrow$ aggressive population engine $\rightarrow$ decarbonise late.}
+\end{frame}
+
+% 5. SCENARIO LIST (test bed)
+\begin{frame}{The test bed: seven scenarios + our own world}
+  \footnotesize
+  \renewcommand{\arraystretch}{1.22}
+  \begin{center}
+  \rowcolors{2}{cInk!5}{white}
+  \begin{tabular}{@{}l l@{}}
+    \rowcolor{cInk!14}\textbf{Scenario} & \textbf{The stress it applies}\\
+    Baseline & calm reference\\
+    Economy stress & a full year of \$15 crude (oil unprofitable)\\
+    Grid stress & heatwaves + low wind (reliability)\\
+    COVID & demand collapse + the negative-oil day\\
+    Hormuz & oil-price shock (strait closed, day 241)\\
+    Ukraine & gas / energy-security shock\\
+    Net-zero mandate & carbon price ramps \$25 $\to$ \$130/t\\
+    Carbon cliff & a shock \emph{announced} day 60, hits day 240 (foresight test)\\
+    \rowcolor{cAcc!12}\textbf{CCS world (ours)} & \textbf{injection + induced seismicity + social licence}\\
+  \end{tabular}
+  \end{center}
   \vskip2mm
-  \begin{tikzpicture}[font=\scriptsize,
-    box/.style={rounded corners,draw=black!50,thick,align=center,minimum height=0.62cm,inner sep=3pt},
-    arr/.style={-{Latex[length=2.2mm]},thick,draw=cMut}]
-    \node[box,fill=black!5] (obs) {\textbf{Observe}};
-    \node[box,fill=cLLM!12,right=0.9cm of obs] (brain) {\textbf{BRAIN} (swap)};
-    \node[box,fill=cRL!12,right=0.9cm of brain] (hands) {\textbf{Hands}};
-    \node[box,fill=cDet!12,right=0.9cm of hands] (world) {\textbf{World}};
-    \draw[arr](obs)--(brain);\draw[arr](brain)--node[above]{macro}(hands);\draw[arr](hands)--node[above]{act}(world);
-    \draw[arr](world.south) to[out=-40,in=-140] node[below]{observe} (obs.south);
-  \end{tikzpicture}
+  \centering\textcolor{cMut}{Same agent, every scenario. The interesting question is not the calm case, it is the shocks.}
 \end{frame}
 
-% 4. GRID FILMSTRIP
-\begin{frame}{The agent \emph{builds} the city as a crisis unfolds}
-  \begin{center}\includegraphics[width=\textwidth]{pitch_filmstrip}\end{center}
-  \vskip1mm
-  \footnotesize From a bare starter grid to a prospering city: it taps oil (wells + pipeline), funds an
-  aggressive \hl{population engine} (houses, jobs, parks), then pivots to clean firm power, all while the
-  \textcolor{cRL}{Hormuz} shock plays out. \textcolor{cMut}{Treasury \$300k $\rightarrow$ \$2.7M, pop 100 $\rightarrow$ 172.}
+% 6. COMPARISON
+\begin{frame}{Pure paradigms vs our \emph{combined} operator}
+  \begin{center}\includegraphics[height=0.64\textheight]{pitch_comparison}\end{center}
+  {\footnotesize A \textbf{pure LLM} cannot run the city ($\sim$37, below the baseline). \hl{Our combined operator} : a greedy-MPC core, \textbf{RL-tuned} knobs, with the \textbf{LLM as a crisis layer} (slide 8), leads on most. \textbf{Pure PPO} edges it only on operational stress it generalises to (grid, economy) : but costs 1.4M training steps (next slide).}
 \end{frame}
 
-% 5. BENCHMARK
-\begin{frame}{Result 1: we beat the benchmark, on \emph{every} scenario}
-  \begin{center}\includegraphics[height=0.7\textheight]{pitch_comparison}\end{center}
-  {\footnotesize Grey = the judges' scripted benchmark. \textbf{All four brains clear it everywhere} (det \& LLM $\approx$68, PPO 65).}
-\end{frame}
-
-% 6. ENGINEERED vs LEARNED + RL CURVE
-\begin{frame}{Result 2: \emph{engineered} vs \emph{learned}, the interesting part}
+% 7. PPO NOT WORTH IT -> ES
+\begin{frame}{PPO is not worth it as the \emph{agent}, but RL-for-tuning is}
   \begin{columns}[T]
-    \column{0.62\textwidth}\includegraphics[width=\textwidth]{pitch_insight}
-    \column{0.37\textwidth}
+    \column{0.61\textwidth}\includegraphics[width=\textwidth]{pitch_insight}
+    \column{0.38\textwidth}
       \includegraphics[width=\textwidth]{pitch_rlcurve}\\[1.5mm]
-      \scriptsize \textbf{Det wins} on \textcolor{cDet}{anticipated carbon shocks} (tuned heuristic);
-      \textbf{PPO wins} on \textcolor{cRL}{stress it never trained on}: it \emph{generalises}.
+      \scriptsize A full \textbf{PPO policy} costs \textbf{1.4M training steps} and still only \emph{ties} the hand-coded heuristic (it does generalise to stress it never saw).
       \smallskip
 
-      \hl{Encode domain knowledge where you can; learn where you can't.}
+      \hl{So we use RL where it pays: an Evolution Strategy that \emph{tunes the heuristic's 12 knobs}, no policy, no 1.4M steps.}
   \end{columns}
 \end{frame}
 
-% 7. LLM CRISIS CONTROL + PROMPT ENGINEERING
+% 8. LLM CRISIS CONTROL
 \begin{frame}{Why an \emph{LLM} for crisis control?}
   \footnotesize
   \begin{columns}[T]
@@ -134,64 +149,61 @@
       \textcolor{cRL}{\textit{``STRAIT OF HORMUZ CLOSED, $\sim$16 mb/d stranded''}}
       \smallskip
 
-      A crisis is \textbf{novel \& rare}: no training data for RL, and a heuristic can't anticipate an
-      unwritten event. \hl{The LLM reasons from the news, zero-shot, and explains itself}: at day 63 of the
-      carbon-cliff it wrote \textit{``pre-emptively decarbonise before costs rise.''}
+      Novel + rare: no training data for RL, and a heuristic can't anticipate an unwritten event.
+      \hl{The LLM reasons from the news, zero-shot, and explains itself}: at day 63 of the carbon-cliff it wrote \textit{``pre-emptively decarbonise before costs rise.''}
     \column{0.48\textwidth}
       \textbf{The prompt engineering (how):}
       \begin{itemize}\setlength\itemsep{2pt}
         \item \textbf{Input}: event news text + 24h weather forecast (solar/wind) + grid-reliability signals.
-        \item \textbf{Output}: a small JSON of intents \{\,expand\_oil, decarbonise, build\_backup, conserve\,\} + a plain-English rationale.
+        \item \textbf{Output}: a small JSON of intents \{\,expand\_oil, decarbonise, build\_backup, conserve\,\} + a rationale.
         \item \textbf{Objective gates}: act only on a \emph{real} signal, so it never over-acts on calm scenarios.
         \item \textbf{Graceful fallback} to the deterministic core on any LLM error.
       \end{itemize}
   \end{columns}
   \vskip1.5mm
-  \centering\hl{Its value is anticipation + reliability + auditable, news-aware decisions, not raw score.}
+  \centering\hl{Its value is anticipation + reliability + auditable news-aware decisions, not raw score.}
 \end{frame}
 
-% 8. STRESS-TEST A
-\begin{frame}{Stress-tested on real shocks: \emph{reads events \& adapts (1/2)}}
+% 9. STRESS-TEST A
+\begin{frame}{Stress-tested on real shocks: \emph{oil shocks (1/2)}}
   \begin{columns}[c]
     \column{0.5\textwidth}\centering\includegraphics[height=0.82\textheight]{pitch_scn_hormuz}
     \column{0.5\textwidth}\centering\includegraphics[height=0.82\textheight]{pitch_scn_covid}
   \end{columns}
 \end{frame}
 
-% 9. STRESS-TEST B
-\begin{frame}{Stress-tested on real shocks: \emph{net-zero \& announced carbon (2/2)}}
+% 10. STRESS-TEST B
+\begin{frame}{Stress-tested on real shocks: \emph{carbon (2/2)}}
   \begin{columns}[c]
     \column{0.5\textwidth}\centering\includegraphics[height=0.82\textheight]{pitch_scn_carbon}
     \column{0.5\textwidth}\centering\includegraphics[height=0.82\textheight]{pitch_scn_netzero}
   \end{columns}
 \end{frame}
 
-% 10. CROSS-SEED
+% 11. CROSS-SEED
 \begin{frame}{Cross-seed sensitivity: does it generalise to \emph{unseen} worlds?}
-  \begin{center}\includegraphics[width=0.84\textwidth]{pitch_xseed}\end{center}
-  \vskip0.5mm
-  {\footnotesize Re-rolling oil fields + weather across 12 random seeds: \hl{score 63.6 $\pm$ 5, never collapses}
-  (the no-oil tax/renewable fallback holds). Solvency varies with oil luck; the budget-limited seismic search is our honest open edge (a fix took 3/8 $\rightarrow$ 7/12 fully-solvent).}
+  \begin{center}\includegraphics[width=0.82\textwidth]{pitch_xseed}\end{center}
+  {\footnotesize Re-rolling oil fields + weather across 12 random seeds: \hl{score 63.6 $\pm$ 5, never collapses} (the no-oil fallback holds).}
 \end{frame}
 
-% 11. CCS + SOCIAL ACCEPTANCE
+% 12. CCS
 \begin{frame}{World contribution: CCS $\times$ seismicity $\times$ \emph{social acceptance}}
   \begin{center}\includegraphics[height=0.6\textheight]{pitch_ccs}\end{center}
   {\footnotesize \hl{Social licence} gates it: pace it, credits flow; over-inject $\rightarrow$ 3 quakes $\rightarrow$ \textbf{permit revoked}.\hfill\textcolor{cMut}{\scriptsize\itshape ``I, DECLARE, BANKRUPTCY!'' : M. Scott}\\
   \textcolor{cMut}{\scriptsize Studied: McGarr \& Theis bounds, US 45Q credit; the \textbf{Groningen} gas field + \textbf{In Salah} CCS.}}
 \end{frame}
 
-% 12. GEOTHERMAL + SOCIAL ACCEPTANCE
+% 13. GEOTHERMAL
 \begin{frame}{World contribution: geothermal (EGS), clean firm power if managed}
   \begin{center}\includegraphics[height=0.62\textheight]{pitch_geo}\end{center}
   {\footnotesize Same \hl{social-acceptance} physics: closed-loop runs for life (\textbf{8{,}772 t CO$_2$ avoided}); over-stimulation $\rightarrow$ swarm $\rightarrow$ \textbf{permit revoked $\rightarrow$ killed} (3{,}298 t).\\
   \textcolor{cMut}{\scriptsize Studied: the \textbf{Basel 2006} \& \textbf{Pohang 2017} (Mw 5.5) EGS projects, both shut down by induced quakes.}}
 \end{frame}
 
-% EXPLAINER + DEMO
-\begin{frame}{Explainable by construction: \emph{live demo}}
+% 14. EXPLAINABLE (net-zero run)
+\begin{frame}{Explainable: the \emph{net-zero run}, decision by decision}
   \centering
-  {\footnotesize Every decision is logged as \hl{action \dotsep cause \dotsep forecast}, a glass-box operator a regulator could audit:}\\[2mm]
+  {\footnotesize Every decision in the net-zero run is logged as \hl{action \dotsep cause \dotsep forecast}, a glass-box a regulator could audit:}\\[2mm]
   \renewcommand{\arraystretch}{1.28}
   \footnotesize
   \rowcolors{2}{cInk!5}{white}
@@ -201,35 +213,30 @@
     d0   & \textcolor{cLLM}{\textbf{build solar}}            & lift renewable share / cut carbon  & R$\uparrow$, fuel$\downarrow$\\
     d21  & \textcolor{cDet}{\textbf{drill producer R4}}      & tap reservoir 4 (1/5 tapped)       & $\sim{+}\$1\text{--}3$k/day\\
     d98  & \textcolor{cLLM}{\textbf{build refinery}}         & refine crude ($+91\%$)             & \$40 to \$76.5/bbl\\
-    d105 & \textcolor{cRL}{\textbf{hold (recovery)}}         & treasury bleeding, preserve cash   & stop the spiral\\
     d138 & \textcolor{cLLM}{\textbf{build house}} (off-coal) & housing headroom for pop           & pop$\uparrow$ staffs oil\\
+    d396 & \textcolor{cRL}{\textbf{retire coal plant}}       & live carbon ruinous at the ramp    & gas + renewables cover\\
   \end{tabular}\\[2.5mm]
-  {\footnotesize \textcolor{cRL}{\textbf{[ live demo: /ui/explain.html ]}}, served straight off the remote server.}
+  {\footnotesize \textcolor{cRL}{\textbf{[ live demo: /ui/explain.html, Load run, DEMO-netzero ]}}}
 \end{frame}
 
-% 15. TAKEAWAYS (4 bold findings)
+% 15. NET-ZERO ANIMATION (both: embed + filmstrip)
+\begin{frame}{Live demo: the net-zero city \emph{decarbonising}}
+  \centering
+  \animategraphics[autoplay,loop,height=0.46\textheight]{6}{anim/nz_}{0}{36}\\[2mm]
+  \includegraphics[width=0.97\textwidth]{pitch_film_netzero}
+\end{frame}
+
+% 16. TAKEAWAYS
 \begin{frame}{Takeaways: three findings}
   \large
   \begin{enumerate}\setlength\itemsep{12pt}
-    \item[\textcolor{cDet}{\textbf{1.}}] \textbf{Every AI paradigm beats the benchmark, but well-engineered heuristics win} on a known objective. Domain knowledge $>$ raw RL/LLM.
+    \item[\textcolor{cDet}{\textbf{1.}}] \textbf{Every AI paradigm beats the baseline, but well-engineered heuristics win} on a known objective. Domain knowledge $>$ raw RL/LLM.
     \item[\textcolor{cRL}{\textbf{2.}}] \textbf{RL generalises to novel stress; the LLM anticipates news-driven crises.} Each adds value exactly where the heuristic cannot.
     \item[\textcolor{cAcc}{\textbf{3.}}] \textbf{We modelled SOCIAL ACCEPTANCE} (social licence) for CCS + geothermal: the human/political limit on energy projects, not only the physics.
   \end{enumerate}
 \end{frame}
 
-% 16. BUG REPORTS
-\begin{frame}{Bonus: bugs we found \& reported to the organisers}
-  \footnotesize
-  An adversarial audit of the engine (we did not touch the judged code):
-  \smallskip
-  \begin{itemize}\setlength\itemsep{4pt}
-    \item \textbf{Oil mass-balance over-credit} (\texttt{world/subsurface.py}): a well can sell barrels a partly-depleted reservoir does not have, inflating treasury (30\% of score).
-    \item \textbf{Cross-reservoir drain vs single-reservoir credit}: production drains the whole 3$\times$3$\times$3 cube but credits only the centre voxel's reservoir, so per-reservoir depletion is self-contradictory.
-    \item \textbf{Survey size default 8 vs documented 4}: an omitted size costs \$60k, not the documented \$15k (cost is quadratic). \emph{Fixed in our agent path.}
-  \end{itemize}
-\end{frame}
-
-% 17. THANK YOU + LOGOS
+% 17. THANK YOU
 \begin{frame}[plain]
   \centering\vskip0.3cm
   {\Huge\textbf{\textcolor{cInk}{Thank you!}}}\\[1mm]
@@ -243,7 +250,19 @@
   \begin{tikzpicture}[lg/.style={draw=cAcc!50,rounded corners,minimum height=0.95cm,minimum width=2.3cm,inner sep=4pt}]
     \node[lg] (x) {\textbf{Claude}}; \node[lg,right=4mm of x] (y) {\textbf{Codex}}; \node[lg,right=4mm of y] (z) {\textbf{Gemini}};
   \end{tikzpicture}\\[6mm]
-  {\footnotesize Reza Najafi \dotsep Sa'eed Telvari \dotsep Ali Raeini}
+  {\footnotesize Reza Najafi \dotsep Saeed Telvari \dotsep Ali Raeini}
+\end{frame}
+
+% 18. BUGS (appendix, after thank-you)
+\begin{frame}{Appendix: bugs we found \& reported to the organisers}
+  \footnotesize
+  An adversarial audit of the engine (we did not touch the judged code):
+  \smallskip
+  \begin{itemize}\setlength\itemsep{4pt}
+    \item \textbf{Oil mass-balance over-credit} (\texttt{world/subsurface.py}): a well can sell barrels a partly-depleted reservoir does not have, inflating treasury (30\% of score).
+    \item \textbf{Cross-reservoir drain vs single-reservoir credit}: production drains the whole 3$\times$3$\times$3 cube but credits only the centre voxel's reservoir, so per-reservoir depletion is self-contradictory.
+    \item \textbf{Survey size default 8 vs documented 4}: an omitted size costs \$60k, not the documented \$15k (cost is quadratic). \emph{Fixed in our agent path.}
+  \end{itemize}
 \end{frame}
 
 \end{document}
